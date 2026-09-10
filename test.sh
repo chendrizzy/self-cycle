@@ -303,6 +303,31 @@ check  "a TRUNCATED arrival is still re-injected" test "$SUBMITS" -gt 1
 eval "$REAL_SUBMIT"; eval "$REAL_SAW"; eval "$REAL_DIALOGS"; eval "$REAL_EXCERPT"
 POLL=3
 
+echo "== a compaction that SUCCEEDS must be recognised even if the command record is not =="
+# do_compact used to insist on seeing our literal "/compact" text before it would look for the
+# compaction at all, making the command text a proxy for the effect. If a release reformats that
+# record, the engine waits out its whole budget and reports failure for a compaction that worked.
+check  "the effect oracle fires on a real compact summary"  compact_effect_seen "$FIX/ok.jsonl" 0
+check  "and on a declined compaction"                       compact_effect_seen "$FIX/declined.jsonl" 0
+check  "and on a compaction error"                          compact_effect_seen "$FIX/cerr.jsonl" 0
+checkn "and stays quiet on an ordinary transcript"          compact_effect_seen "$FIX/neither.jsonl" 0
+
+REAL_SUBMIT2="$(declare -f submit)"; REAL_SAW2="$(declare -f saw_user_text)"
+REAL_DIALOGS2="$(declare -f handle_dialogs)"
+handle_dialogs() { :; }
+POLL=1; PROCESS_WAIT_SECS=6; PROCESS_NOTE_SECS=999; SEND_ATTEMPTS=2
+SUBMITS=0
+submit()        { SUBMITS=$((SUBMITS+1)); return 0; }
+saw_user_text() { return 1; }                       # the /compact command record never matches
+submit_until_seen "$SURF" "$FIX/ok.jsonl" 0 "/compact" "/compact" "t-effect" "" compact_effect_seen
+check  "success is reported from the effect alone"   test $? -eq 0
+check  "and it still only ever typed once"           test "$SUBMITS" -eq 1
+# Without the effect oracle the same state must NOT be called success.
+submit_until_seen "$SURF" "$FIX/ok.jsonl" 0 "/compact" "/compact" "t-noeffect"
+check  "no oracle, no record -> still submitted-but-unprocessed (rc 3)" test $? -eq 3
+
+eval "$REAL_SUBMIT2"; eval "$REAL_SAW2"; eval "$REAL_DIALOGS2"; POLL=3
+
 echo
 echo "RESULT pass=$PASS fail=$FAIL"
 [[ $FAIL -eq 0 ]]

@@ -452,15 +452,29 @@ submit() {
 # be present for delivery to count. Without <whole>, a paste the TUI collapsed to head+tail passes,
 # because the nonce rides on the tail - which is exactly how a 72%-truncated prompt was logged as
 # "OK continuation-prompt consumed (attempt 1, 3s)".
+# The compact phase's real goal is the EFFECT, not our keystrokes. Watching only for the "/compact"
+# command record makes the command text a proxy for compaction, and a proxy can fail on its own:
+# a Claude Code release that formats the local-command record differently, or marks it isMeta, would
+# leave the engine waiting out its whole budget and reporting failure for a compaction that actually
+# SUCCEEDED. The effect is directly observable, so observe it.
+compact_effect_seen() {
+  local f="$1" off="$2"
+  saw_compact_summary  "$f" "$off" && return 0
+  saw_compact_declined "$f" "$off" && return 0
+  saw_compact_error    "$f" "$off" && return 0
+  return 1
+}
+
 submit_until_seen() {
-  local surf="$1" f="$2" off="$3" text="$4" needle="$5" label="$6" whole="${7:-}"
-  local attempt rc waited resend next_note
+  local surf="$1" f="$2" off="$3" text="$4" needle="$5" label="$6" whole="${7:-}" alt="${8:-}"
+  local attempt rc waited resend next_note sent=0
   for (( attempt = 1; attempt <= SEND_ATTEMPTS; attempt++ )); do
     handle_dialogs "$surf"
     # If submit() could not even get the text in and submitted, there is nothing to wait for.
     # Retry promptly instead of burning a whole wait window on a keystroke we know never landed —
     # this is what made a dropped Enter cost 45s of dead time on a restarted pane.
     submit "$surf" "$text"; rc=$?
+    (( rc == 0 )) && sent=$(( sent + 1 ))
     if (( rc == 2 )); then
       # BOX_WAIT_SECS of polling already proved this pane renders no input box. Further attempts
       # would each re-wait the same budget and hit the hard deadline, which skips the notify path.
@@ -487,6 +501,11 @@ submit_until_seen() {
     waited=0; resend=0; next_note="$PROCESS_NOTE_SECS"
     while (( waited < PROCESS_WAIT_SECS )); do
       sleep "$POLL"; waited=$(( waited + POLL ))
+      # The effect counts as success even if the command record never matched.
+      if [[ -n "$alt" ]] && "$alt" "$f" "$off"; then
+        log "OK $label took effect (observed directly, attempt $attempt, ${waited}s)"
+        return 0
+      fi
       if saw_user_text "$f" "$off" "$needle"; then
         # The nonce landed. Did ALL of it land? Any-match over the window, so once a complete copy
         # arrives this passes even though the truncated copy is still on disk ahead of it.
@@ -498,7 +517,7 @@ submit_until_seen() {
         return 0
       fi
       if (( waited >= next_note )); then
-        log "$label submitted but not processed after ${waited}s; session busy or box cleared by hand - waiting, NOT re-injecting"
+        log "$label still not run ${waited}s after it was submitted; total copies sent so far: $sent (no new injection this round). Session is mid-turn or the box was cleared by hand."
         next_note=$(( next_note + PROCESS_NOTE_SECS ))
       fi
       handle_dialogs "$surf"
@@ -553,7 +572,7 @@ handle_dialogs() {
 do_compact() {
   local surf="$1" f="$2" off="$3" prompt="$4" nonce="$5" armed_pid="${6:-}" outcome="compacted"
   local src
-  submit_until_seen "$surf" "$f" "$off" "/compact" "/compact" "compact-command"; src=$?
+  submit_until_seen "$surf" "$f" "$off" "/compact" "/compact" "compact-command" "" compact_effect_seen; src=$?
   if (( src != 0 )); then
     if (( src == 3 )); then
       # The box took it and emptied, but it never ran. Either it is queued behind the session's

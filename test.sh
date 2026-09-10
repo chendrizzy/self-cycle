@@ -268,6 +268,41 @@ checkn "full-payload check rejects a TRUNCATED copy"                    saw_user
 check  "full-payload check accepts a complete copy"                     saw_user_text "$FIX/whole.jsonl" 0 "$WHOLE"
 check  "and still finds it when a truncated copy came first"            saw_user_text "$FIX/whole.jsonl" 0 "$WHOLE"
 
+echo "== a proven submission must never be retyped (the duplicate-/compact defect) =="
+# A busy session does not write a queued message to the transcript until its turn ends, and a human
+# who deletes our injection has refused it. Both look identical to a transcript oracle: no record.
+# The engine used to read that silence as "injection failed" and retype - which submitted SEVEN
+# /compact commands into one mid-turn session, each a fresh context-destroying command.
+REAL_SUBMIT="$(declare -f submit)"; REAL_SAW="$(declare -f saw_user_text)"
+REAL_DIALOGS="$(declare -f handle_dialogs)"; REAL_EXCERPT="$(declare -f screen_excerpt)"
+handle_dialogs() { :; }
+screen_excerpt()  { printf 'stub-screen'; }
+POLL=1; PROCESS_WAIT_SECS=3; PROCESS_NOTE_SECS=999; SEND_ATTEMPTS=3
+
+SUBMITS=0
+submit()        { SUBMITS=$((SUBMITS+1)); return 0; }   # keystrokes provably landed and submitted
+saw_user_text() { return 1; }                            # transcript never shows it
+submit_until_seen "$SURF" "$FIX/ok.jsonl" 0 "/compact" "/compact" "t-compact"; RC=$?
+check  "a submitted command is typed exactly ONCE, never retyped" test "$SUBMITS" -eq 1
+check  "and the caller is told it was submitted-but-unprocessed (rc 3)" test "$RC" -eq 3
+
+# The retry path must survive: a submit that never landed SHOULD be retried.
+SUBMITS=0
+submit() { SUBMITS=$((SUBMITS+1)); return 1; }           # keystrokes did not register
+submit_until_seen "$SURF" "$FIX/ok.jsonl" 0 "x" "x" "t-fail"; RC=$?
+check  "a failed injection is still retried every attempt" test "$SUBMITS" -eq "$SEND_ATTEMPTS"
+check  "and reports plain failure (rc 1), not rc 3"        test "$RC" -eq 1
+
+# Truncation is a POSITIVE observation that the payload on disk is wrong, so it must still resend.
+SUBMITS=0
+submit()        { SUBMITS=$((SUBMITS+1)); return 0; }
+saw_user_text() { case "$3" in "NONCE-X") return 0 ;; *) return 1 ;; esac; }
+submit_until_seen "$SURF" "$FIX/ok.jsonl" 0 "body" "NONCE-X" "t-trunc" "whole-body"; RC=$?
+check  "a TRUNCATED arrival is still re-injected" test "$SUBMITS" -gt 1
+
+eval "$REAL_SUBMIT"; eval "$REAL_SAW"; eval "$REAL_DIALOGS"; eval "$REAL_EXCERPT"
+POLL=3
+
 echo
 echo "RESULT pass=$PASS fail=$FAIL"
 [[ $FAIL -eq 0 ]]

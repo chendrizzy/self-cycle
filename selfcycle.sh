@@ -23,7 +23,8 @@ REGISTRY="$HOME/.cmuxterm/claude-hook-sessions.json"
 PROJECTS="$HOME/.claude/projects"
 
 # ---- tunables (env-overridable) ---------------------------------------------------------------
-SEND_VERIFY_SECS="${SELFCYCLE_SEND_VERIFY_SECS:-45}"   # wait for one injection to show in transcript
+PROCESS_WAIT_SECS="${SELFCYCLE_PROCESS_WAIT_SECS:-600}"  # wait for a PROVEN-submitted message to run
+PROCESS_NOTE_SECS="${SELFCYCLE_PROCESS_NOTE_SECS:-60}"   # how often to log that we are still waiting
 SEND_ATTEMPTS="${SELFCYCLE_SEND_ATTEMPTS:-8}"          # re-injections before giving up on a prompt
 COMPACT_TIMEOUT="${SELFCYCLE_COMPACT_TIMEOUT:-900}"    # wait for compaction to finish
 RESTART_TIMEOUT="${SELFCYCLE_RESTART_TIMEOUT:-240}"    # wait for a respawned session to register
@@ -397,7 +398,7 @@ send_chunked() {
 # Why this is not just "send then press enter": a session that has just respawned is still
 # replaying its restored conversation, and during that window the pane accepts the bracketed paste
 # into its buffer but drops the Enter. The text then sits in the box forever. Transcript-level
-# verification does eventually notice, but only after a whole SEND_VERIFY_SECS window, and it cannot
+# verification does eventually notice, but only after a whole wait window, and it cannot
 # tell our Enter from a human pressing Enter to rescue us — which is exactly how a real refresh
 # reported success for a keypress the operator had to make by hand.
 #
@@ -453,12 +454,12 @@ submit() {
 # "OK continuation-prompt consumed (attempt 1, 3s)".
 submit_until_seen() {
   local surf="$1" f="$2" off="$3" text="$4" needle="$5" label="$6" whole="${7:-}"
-  local attempt waited rc
+  local attempt rc waited resend next_note
   for (( attempt = 1; attempt <= SEND_ATTEMPTS; attempt++ )); do
     handle_dialogs "$surf"
     # If submit() could not even get the text in and submitted, there is nothing to wait for.
-    # Retry promptly instead of burning a whole SEND_VERIFY_SECS window on a keystroke we know
-    # never landed — this is what made a dropped Enter cost 45s of dead time on a restarted pane.
+    # Retry promptly instead of burning a whole wait window on a keystroke we know never landed —
+    # this is what made a dropped Enter cost 45s of dead time on a restarted pane.
     submit "$surf" "$text"; rc=$?
     if (( rc == 2 )); then
       # BOX_WAIT_SECS of polling already proved this pane renders no input box. Further attempts
@@ -471,22 +472,40 @@ submit_until_seen() {
       sleep "$POLL"
       continue
     fi
-    waited=0
-    while (( waited < SEND_VERIFY_SECS )); do
+
+    # submit() returned 0, which means it SAW our text in the box and then saw the box empty after
+    # Enter. That is proof the text left the box, so retyping it now would submit a SECOND copy.
+    # An absent transcript record does NOT mean the injection failed; it means "not processed yet",
+    # and there are two ordinary reasons for it:
+    #   - the session is mid-turn (subagents running), and Claude Code does not write a queued
+    #     message to the transcript until the current turn ends;
+    #   - a human cleared the box, which is a REFUSAL, not a delivery failure.
+    # Retyping on that silence is what put SEVEN /compact commands into one busy session,
+    # each one a fresh context-destroying command the operator had to delete by hand. So wait out
+    # the whole processing budget instead. Only a TRUNCATED arrival earns a resend, because that is
+    # a positive observation that the payload on disk is wrong rather than an absence of evidence.
+    waited=0; resend=0; next_note="$PROCESS_NOTE_SECS"
+    while (( waited < PROCESS_WAIT_SECS )); do
       sleep "$POLL"; waited=$(( waited + POLL ))
       if saw_user_text "$f" "$off" "$needle"; then
         # The nonce landed. Did ALL of it land? Any-match over the window, so once a complete copy
         # arrives this passes even though the truncated copy is still on disk ahead of it.
         if [[ -n "$whole" ]] && ! saw_user_text "$f" "$off" "$whole"; then
           log "WARN $label arrived TRUNCATED (nonce present, body incomplete) on attempt $attempt/$SEND_ATTEMPTS; re-injecting"
-          break
+          resend=1; break
         fi
         log "OK $label consumed (attempt $attempt, ${waited}s)"
         return 0
       fi
+      if (( waited >= next_note )); then
+        log "$label submitted but not processed after ${waited}s; session busy or box cleared by hand - waiting, NOT re-injecting"
+        next_note=$(( next_note + PROCESS_NOTE_SECS ))
+      fi
       handle_dialogs "$surf"
     done
-    log "WARN $label not consumed on attempt $attempt/$SEND_ATTEMPTS; re-injecting"
+    (( resend )) && continue
+    log "FAIL $label was submitted but never processed within ${PROCESS_WAIT_SECS}s; NOT re-injecting (a second copy would run it twice); screen was: $(screen_excerpt "$surf")"
+    return 3
   done
   log "FAIL $label never consumed after $SEND_ATTEMPTS attempts"
   return 1
@@ -533,8 +552,19 @@ handle_dialogs() {
 # ---- phases ------------------------------------------------------------------------------------
 do_compact() {
   local surf="$1" f="$2" off="$3" prompt="$4" nonce="$5" armed_pid="${6:-}" outcome="compacted"
-  if ! submit_until_seen "$surf" "$f" "$off" "/compact" "/compact" "compact-command"; then
-    outcome="compact-not-issued"
+  local src
+  submit_until_seen "$surf" "$f" "$off" "/compact" "/compact" "compact-command"; src=$?
+  if (( src != 0 )); then
+    if (( src == 3 )); then
+      # The box took it and emptied, but it never ran. Either it is queued behind the session's
+      # current turn and will compact later on its own, or a human deleted it. Both mean the same
+      # thing for us: do not send it again. Name the state so the log does not claim it was never
+      # issued -- it was, and it may still fire.
+      outcome="compact-accepted-not-run"
+      log "WARN /compact was accepted by the input box but never ran; it may still be queued behind the running turn. Not sending it again."
+    else
+      outcome="compact-not-issued"
+    fi
   else
     local waited=0 done=0 misses=0
     while (( waited < COMPACT_TIMEOUT )); do

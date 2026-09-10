@@ -62,14 +62,24 @@ If it still cannot deliver, it fires a `cmux notify` and flashes the pane. It ne
 ## Why it does not stall
 
 - **No readiness guessing from chrome.** It never reads footer text to decide whether the TUI is
-  ready, because that text changes between releases. It injects and then proves the injection was
-  consumed, retrying until it is. Keystrokes sent to a busy pane are harmless.
+  ready, because that text changes between releases. It injects, then proves the injection was
+  consumed.
 - **One exception, and it is structural: it waits for the input box to exist.** A pane with no
   `❯` line cannot be typed into at all, so waiting for one is not counted as an injection attempt
   (default budget 7 minutes, `SELFCYCLE_BOX_WAIT_SECS`). This matters far more after a restart than
   after a compaction, but the same code path serves both.
-- Injecting mid-turn is safe: Claude Code **queues** typed text plus Enter and runs it after the
-  current turn. It does not interrupt and is not dropped.
+- **It retypes only what provably did not land.** Once the keystroke layer has seen our text enter
+  the box and the box empty again, the text is gone from the box and will not be typed a second
+  time. This matters because an absent transcript record has two innocent causes — the session is
+  mid-turn, so Claude Code has **queued** the message and will not write it to the transcript until
+  the turn ends; or a human deleted our injection, which is a refusal. Treating that silence as a
+  failed injection is what once submitted seven `/compact` commands into one busy session. The
+  engine now waits out a processing budget instead (default 10 minutes,
+  `SELFCYCLE_PROCESS_WAIT_SECS`), then reports `compact-accepted-not-run` and notifies rather than
+  typing again. The one thing that does earn a resend is a **truncated** arrival, because seeing a
+  short copy on disk is evidence the payload is wrong, not an absence of evidence.
+- Injecting mid-turn does not interrupt the session and is not dropped — but the queued message is
+  invisible to the transcript until it runs, so never read transcript silence as non-delivery.
 - Every `cmux` call retries 4x with backoff, because socket writes can transiently fail.
 - A hard 30-minute deadline kills the watchdog, **announcing itself in the log and by notify first**
   so a death-by-cap is never mistaken for the machine sleeping; a lock stops two cycles racing.

@@ -81,6 +81,27 @@ checkn "no false compaction-error on plain traffic" saw_compact_error    "$FIX/n
 check  "content-block array form is matched"        saw_user_text "$FIX/ok.jsonl" 0 "hi"
 check  "offset past EOF rescans instead of missing" saw_compact_summary "$FIX/ok.jsonl" 999999
 
+echo "== prompt flattening (newlines self-submit in a Claude TUI) =="
+# cmux send delivers an embedded newline as ENTER, so a multi-line prompt submits line by line.
+# The one property that must always hold: what we transmit contains NO newline.
+nl_count() { printf '%s' "$1" | tr -cd '\n' | wc -c | tr -d ' '; }
+MULTI="line one
+line two
+
+line three"
+FLAT="$(flatten_prompt "$MULTI")"
+echo "  flattened -> [$FLAT]"
+check  "flattened prompt contains no newline" test "$(nl_count "$FLAT")" -eq 0
+check  "flattened prompt keeps all the words" test "$FLAT" = "line one line two line three"
+check  "a single-line prompt is left alone"   test "$(flatten_prompt "already one line")" = "already one line"
+check  "blank-line runs collapse to one space" test "$(flatten_prompt "a
+
+b")" = "a b"
+CR="$(printf 'a\r\nb')"
+check  "carriage returns are flattened too"   test "$(nl_count "$(flatten_prompt "$CR")")" -eq 0
+REAL="$(printf 'Continue the work.\n\n- step one\n- step two\n\n1. do this\n2. then that')"
+check  "a realistic continuation prompt flattens clean" test "$(nl_count "$(flatten_prompt "$REAL")")" -eq 0
+
 echo
 echo "RESULT pass=$PASS fail=$FAIL"
 [[ $FAIL -eq 0 ]]

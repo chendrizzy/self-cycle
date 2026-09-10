@@ -227,11 +227,32 @@ surface_pid() {
 # text accumulates. Only backspace works. Stale text would turn "/compact" into "JUNK/compact",
 # so this runs before every submit. Backspace on an empty box is a harmless no-op.
 clear_input() {
-  local surf="$1" n line len i
-  line="$(cmuxr read-screen --surface "$surf" --lines 30 2>/dev/null | grep -E '^❯' | tail -1)"
-  len=${#line}
-  n=$(( len + 24 )); (( n < 24 )) && n=24; (( n > 400 )) && n=400
-  for (( i = 0; i < n; i++ )); do "$CMUX_BIN" send-key --surface "$surf" backspace >/dev/null 2>&1; done
+  local surf="$1" round cur n i
+  # One pass is not enough: the screen lags the keystrokes, and a multi-line box only exposes its
+  # last line at a time. Clear, re-read, repeat until the box is verifiably empty. Leftover text
+  # would otherwise prefix the next command and silently corrupt it.
+  for round in 1 2 3 4 5 6; do
+    cur="$(input_line "$surf")"
+    [[ -z "$cur" ]] && return 0
+    n=$(( ${#cur} + 40 )); (( n > 600 )) && n=600
+    for (( i = 0; i < n; i++ )); do "$CMUX_BIN" send-key --surface "$surf" backspace >/dev/null 2>&1; done
+    sleep 1
+  done
+  [[ -z "$(input_line "$surf")" ]]
+}
+
+# Collapse a prompt to ONE line before sending it.
+#
+# This is the single most important rule for injecting into a Claude Code TUI: `cmux send` delivers
+# an embedded newline as an ENTER, so a multi-line prompt SELF-SUBMITS LINE BY LINE. Verified with
+# no Enter pressed at all: a 12-line paste arrived as three separate messages while the remaining
+# lines sat in the box. That is what truncated a continuation prompt to its first line, and what
+# then interleaved fragments of successive retries into one corrupt message.
+#
+# A shell pane behaves the OPPOSITE way -- there newlines are literal text -- so testing injection
+# against a shell proves nothing about a Claude pane. Do not generalise between them.
+flatten_prompt() {
+  printf '%s' "$1" | tr '\n\r' '  ' | tr -s ' '
 }
 
 # Current contents of the input line (empty string when the box is empty).
@@ -253,10 +274,11 @@ input_line() {
 # all); after Enter, confirm the box emptied (proves the submit registered). A dropped Enter is now
 # caught in seconds and retried without retyping.
 submit() {
-  local surf="$1" text="$2"
+  local surf="$1" raw="$2" text
+  text="$(flatten_prompt "$raw")"   # newlines would self-submit line by line
   local probe attempt line
   # a distinctive prefix of our own text, so we never act on something the user typed
-  probe="$(printf '%s' "$text" | head -1 | cut -c1-24)"
+  probe="$(printf '%s' "$text" | cut -c1-24)"
 
   clear_input "$surf"
   cmuxr send --surface "$surf" "$text" >/dev/null 2>&1 || return 1

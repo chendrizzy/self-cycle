@@ -1,0 +1,99 @@
+---
+name: self-refresh
+description: Make THIS Claude Code session restart itself in place - exit and resume the same conversation in the same cmux pane - and then automatically continue its outstanding work, by arming a detached watchdog that respawns the pane on its tracked resume command and re-prompts the restored session. Use when the user asks a session or agent to self-refresh, self-restart, restart itself, refresh itself, reload, bounce, recycle, cycle itself, or pick up a new Claude Code version without losing the conversation.
+disable-model-invocation: false
+user-invocable: true
+---
+
+# self-refresh
+
+Restarts **your own** pane on its cmux-tracked resume command, then re-prompts the restored session
+so it continues instead of sitting idle. The conversation survives; the process does not.
+
+## Do this
+
+Write a continuation prompt describing **the actual outstanding work**, then run:
+
+```bash
+~/.claude/skills/self-cycle/selfcycle.sh refresh "<continuation prompt>"
+```
+
+Make it specific — name the current task, the next concrete step, and what is already done and must
+not be redone. After the restart this prompt is the only thing steering you.
+
+**Then end your turn immediately with one sentence telling the user you armed it.** Your pane is
+about to be killed. Anything you start now is lost, and any background task you are waiting on dies
+with the process.
+
+## Do NOT arm this when
+
+- you are mid-task on work a restart would lose or duplicate
+- a `/goal` is active and its work is still in flight
+- you have background tasks, monitors, or subagents whose results you still need
+- you are the driver of a multi-session sweep — refresh yourself **last**, after every other session
+
+## Reading the result
+
+- `SELFCYCLE_ARMED mode=refresh ...` — armed; the pane respawns in ~8s.
+- `SELFCYCLE_ABORT <reason>` — **nothing was armed and your pane is safe.** Report the reason.
+  The most important one: **`no cmux resume binding for surface <id>`**. Respawning without a
+  tracked resume command drops the pane into a bare shell and destroys the conversation, so the
+  engine refuses. Sessions launched by typing `claude` into a shell have no binding; only
+  cmux-launched agent sessions do. Check with `cmux surface resume show`.
+
+## What the watchdog does
+
+It runs detached (reparented to launchd), so it outlives the process it is about to kill — this is
+the whole reason a session cannot restart itself synchronously.
+
+1. Reads the pane's tracked resume command (`cmux surface resume show`), which carries your session
+   id, so `--resume` reopens **this** conversation.
+2. `cmux respawn-pane --surface <id> --command "<resume>"`.
+3. Waits for a new claude process (pid different from the one captured at arm time), answering
+   known-safe blocking dialogs on the way: `Resume from summary?` and the folder-trust prompt.
+   It deliberately does **not** blanket-press Enter — a tool-permission prompt must never be
+   auto-approved by a restart watchdog.
+4. Sends your continuation prompt, then proves it was consumed: a new `user` record in the
+   transcript carrying a unique nonce, followed by an `assistant` turn. Up to 8 re-injections.
+
+Terminal outcome lands in `~/.claude/skills/self-cycle/state/selfcycle.log`.
+
+## Healing
+
+- **Pane fell back to a bare shell** (respawn raced the app): re-issues the respawn, up to 2 times.
+- **Pane hosts a background agent**: respawn is impossible for these. It stops immediately rather
+  than retrying, notifies, and says so — no pretending it worked.
+- **Non-terminal agent surface**: refused at arm time; keystroke injection cannot reach those.
+- **New pid never appears**: it injects anyway. Verification is what proves success, not the pid, so
+  a missing pid costs nothing.
+
+## Why it does not stall
+
+- **No readiness detection.** It never guesses from footer text whether the restored TUI is ready.
+  It injects and re-injects until the transcript proves the prompt was consumed. Keystrokes sent to
+  a still-booting pane are harmless no-ops the retry loop absorbs.
+- The continuation prompt is sent on **every** terminal path, including failures.
+- Every `cmux` call retries 4x with backoff; a hard 30-minute deadline bounds the watchdog; a
+  per-surface lock stops two cycles racing.
+- The `cmux` binary is resolved and proven responsive (`cmux ping` → `PONG`) **before** arming, so a
+  watchdog that could never inject is refused rather than armed.
+
+## Embedded cmux facts (so you need not load the cmux skill)
+
+- `cmux send` / `cmux send-key` are focus-independent; the pane need not be focused.
+- `cmux surface resume show --surface <id>` prints the tracked resume command, or nothing.
+- `cmux respawn-pane --surface <id> --command <cmd>` relaunches a pane's process.
+- Only `backspace` clears Claude Code's input box (`ctrl+u`/`ctrl+w`/`escape` do not).
+- `--resume <id>` keeps the **same** session id and appends to the **same** transcript file, so the
+  verification cursor stays valid across the restart.
+- The `claude_code` status pill is not a liveness signal — use the process table.
+
+## Recovery
+
+```bash
+~/.claude/skills/self-cycle/selfcycle.sh status   # is a cycle armed? recent log lines
+~/.claude/skills/self-cycle/selfcycle.sh abort    # release the lock, cancel
+~/.claude/skills/self-cycle/selfcycle.sh doctor   # finish a cycle whose watchdog died
+```
+
+If a session came back from a restart but was never re-prompted, `doctor` re-arms the delivery.

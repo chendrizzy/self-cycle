@@ -1,0 +1,615 @@
+#!/usr/bin/env bash
+# selfcycle.sh — shared engine for /self-compact and /self-refresh.
+#
+# A Claude Code session drives its OWN compaction or restart by injecting keystrokes into its own
+# cmux surface, then guarantees it resumes outstanding work afterwards.
+#
+# CORE DESIGN RULE — why this is reliable where screen-scraping watchdogs are not:
+#   We never try to detect "is the TUI ready for input?" from terminal chrome. Chrome changes every
+#   Claude Code release and any missed match strands the session idle forever. Instead we INJECT and
+#   then PROVE the injection was consumed by looking for it in the session's own transcript JSONL.
+#   Not proven yet => inject again. This closed loop is correct regardless of how long startup takes,
+#   what the footer says, or whether the session was mid-turn.
+#
+# NOTE ON `set -e`: deliberately NOT enabled. This script's whole job is to keep going when a step
+# fails. A stray non-zero (a grep with no match, a transient socket error) must never abort the
+# watchdog, because aborting is exactly the failure mode we exist to prevent.
+set -uo pipefail
+
+SELF="${BASH_SOURCE[0]}"
+DIR="$(cd "$(dirname "$SELF")" && pwd)"
+STATE="$DIR/state"
+REGISTRY="$HOME/.cmuxterm/claude-hook-sessions.json"
+PROJECTS="$HOME/.claude/projects"
+
+# ---- tunables (env-overridable) ---------------------------------------------------------------
+SEND_VERIFY_SECS="${SELFCYCLE_SEND_VERIFY_SECS:-45}"   # wait for one injection to show in transcript
+SEND_ATTEMPTS="${SELFCYCLE_SEND_ATTEMPTS:-8}"          # re-injections before giving up on a prompt
+COMPACT_TIMEOUT="${SELFCYCLE_COMPACT_TIMEOUT:-900}"    # wait for compaction to finish
+RESTART_TIMEOUT="${SELFCYCLE_RESTART_TIMEOUT:-240}"    # wait for a respawned session to register
+MOVED_TIMEOUT="${SELFCYCLE_MOVED_TIMEOUT:-180}"        # wait for the session to actually start working
+DEADLINE_SECS="${SELFCYCLE_DEADLINE_SECS:-1800}"       # absolute cap; watchdog always exits by this
+ARM_DELAY="${SELFCYCLE_ARM_DELAY:-8}"                  # let the caller finish its turn first
+POLL="${SELFCYCLE_POLL:-3}"
+
+DEFAULT_PROMPT='Your session was just cycled by self-cycle (this is an automated continuation prompt, not a new task). Your conversation was preserved. Re-read your most recent context — including any active /goal, todo list, and the last few messages — and CONTINUE the outstanding work exactly where you left off. Do not restart anything from scratch, do not re-run work that already completed, and do not ask the user what to do next; if the prior work is finished, say so briefly and stop.'
+
+# ---- primitives --------------------------------------------------------------------------------
+now() { date +%s; }
+stamp() { date -u +%FT%TZ; }
+LOG="${SELFCYCLE_LOG:-$STATE/selfcycle.log}"
+log() { mkdir -p "$STATE"; printf '%s %s\n' "$(stamp)" "$*" >> "$LOG"; printf '%s\n' "$*" >&2; }
+
+# Locate a WORKING cmux binary. Hardcoding a PATH is what broke this: the detached watchdog runs
+# under `env -i`, so it loses the environment that made `cmux` resolvable for its parent, and the
+# once-valid /usr/local/bin/cmux is now a dangling symlink into a volume path that no longer exists.
+# So we resolve a real binary and PROVE it answers (`cmux ping` -> PONG, which needs no arguments and
+# no surface), rather than trusting that a path exists.
+resolve_cmux() {
+  local c
+  for c in "${SELFCYCLE_CMUX_BIN:-}" "$(command -v cmux 2>/dev/null)" \
+           /opt/homebrew/bin/cmux /usr/local/bin/cmux \
+           /Applications/cmux.app/Contents/Resources/bin/cmux \
+           "$HOME/Applications/cmux.app/Contents/Resources/bin/cmux"; do
+    [[ -n "$c" && -x "$c" ]] || continue
+    [[ "$("$c" ping 2>/dev/null)" == "PONG" ]] && { printf '%s' "$c"; return 0; }
+  done
+  return 1
+}
+CMUX_BIN="${SELFCYCLE_CMUX_BIN:-cmux}"
+
+# Every cmux call is retried: the socket can transiently refuse writes (observed:
+# "Failed to write to socket (Broken pipe, errno 32)") while the app is busy respawning a pane.
+# A detached process CAN reach the socket (verified: ppid=1, env -i) — transient failures are the
+# only real hazard, so retry rather than avoid.
+cmuxr() {
+  local a out rc
+  for a in 1 2 3 4; do
+    out="$("$CMUX_BIN" "$@" 2>&1)"; rc=$?
+    if [[ $rc -eq 0 ]]; then printf '%s' "$out"; return 0; fi
+    [[ $a -lt 4 ]] && sleep $(( a ))
+  done
+  printf '%s' "$out"; return 1
+}
+
+notify_fail() {
+  local surf="$1" msg="$2"
+  cmuxr notify --title "self-cycle FAILED" --body "$msg" --surface "$surf" >/dev/null 2>&1
+  cmuxr trigger-flash --surface "$surf" >/dev/null 2>&1
+}
+
+# ---- identity resolution -----------------------------------------------------------------------
+resolve_session() {                       # resolve_session <surface> -> session id
+  local surf="$1" sid=""
+  [[ -f "$REGISTRY" ]] && sid="$(jq -r --arg s "$surf" '.activeSessionsBySurface[$s].sessionId // empty' "$REGISTRY" 2>/dev/null)"
+  if [[ -z "$sid" && -n "${SELFCYCLE_SESSION_ID:-}" ]]; then sid="$SELFCYCLE_SESSION_ID"; fi
+  printf '%s' "$sid"
+}
+
+resolve_transcript() {                    # resolve_transcript <session id> -> path
+  # Find by exact filename anywhere under ~/.claude/projects: independent of the session's cwd,
+  # which we cannot assume matches the watchdog's cwd.
+  find "$PROJECTS" -maxdepth 2 -name "$1.jsonl" -type f 2>/dev/null | head -1
+}
+
+tx_size() { stat -f %z "$1" 2>/dev/null || echo 0; }
+
+# Emit only transcript records appended after <offset>. If the file shrank (rotation/truncation)
+# fall back to the whole file — the nonce is unique, so re-scanning cannot produce a false positive.
+tx_new() {
+  local f="$1" off="$2" size; size="$(tx_size "$f")"
+  (( size < off )) && off=0
+  tail -c "+$(( off + 1 ))" "$f" 2>/dev/null
+}
+
+# A user record whose text contains <needle>. Handles content as string OR content-block array.
+# NOTE: `jq -e` derives its exit status from the LAST value it emitted, not from "any value was
+# true". Asking jq for a boolean per record therefore reports the verdict of the final record only —
+# which made this return false whenever the nonce was not in the very last message, causing endless
+# re-injection. So jq only EXTRACTS text and grep decides, because grep -q is genuinely any-match.
+saw_user_text() {
+  local f="$1" off="$2" needle="$3"
+  tx_new "$f" "$off" \
+    | jq -r 'select(.type=="user" and (.isMeta != true))
+             | (.message.content // "")
+             | (if type=="array" then (map(.text? // "") | join(" ")) else tostring end)' 2>/dev/null \
+    | grep -qF -- "$needle"
+}
+
+saw_compact_summary() {
+  tx_new "$1" "$2" | jq -e 'select(.isCompactSummary == true)' >/dev/null 2>&1
+}
+
+# /compact can legitimately refuse ("Not enough messages to compact.") and write NO summary record.
+# Treating that as failure would hang forever, so it counts as a completed compaction.
+# A compaction that ERRORS writes to stderr and produces no summary record. Verified shape:
+#   {"type":"system","subtype":"local_command",
+#    "content":"<local-command-stderr>Error during compaction: ...</local-command-stderr>"}
+# Without this the watchdog waits out the whole COMPACT_TIMEOUT (900s) on an already-dead compaction.
+saw_compact_error() {
+  tx_new "$1" "$2" \
+    | jq -r 'select(.type=="system" and .subtype=="local_command") | (.content // "") | tostring' 2>/dev/null \
+    | grep -qiE 'Error during compaction|Compaction failed|failed to compact'
+}
+
+saw_compact_declined() {
+  # same any-match reasoning as saw_user_text: extract with jq, decide with grep
+  tx_new "$1" "$2" \
+    | jq -r 'select(.type=="system" and .subtype=="local_command") | (.content // "") | tostring' 2>/dev/null \
+    | grep -qiE 'Not enough messages to compact|No conversation to compact|Nothing to compact'
+}
+
+saw_assistant_after() {                   # session actually started working again
+  tx_new "$1" "$2" | jq -e 'select(.type=="assistant")' >/dev/null 2>&1
+}
+
+# Ground-truth liveness. The claude_code status pill is NOT a liveness signal: it has two
+# independent writers with different vocabularies, and it can drop or go stale while the session is
+# perfectly alive — that is exactly what produced the false "pane-lost" at 05:13:17Z, when the pane
+# was merely showing a rate-limit dialog. A pid either exists or it does not.
+# ponytail: bare pid check, no start-time guard. Pid reuse inside one cycle's ~30min window would
+# need the OS to wrap the whole pid space; add a pidStartSeconds comparison if that ever bites.
+pid_alive() { [[ -n "$1" ]] && ps -p "$1" >/dev/null 2>&1; }
+
+# The cmux status TAG does not reliably cover every live session (this very session runs fine with no
+# tag at all). The hook registry does, and it is keyed by session id rather than surface, so prefer
+# it and treat the tag as a secondary source.
+session_pid() {
+  [[ -f "$REGISTRY" ]] || return 1
+  jq -r --arg id "$1" '.sessions[$id].pid // empty' "$REGISTRY" 2>/dev/null
+}
+
+# Ground truth for OUR OWN session: arm always runs as a descendant of the claude process it is
+# cycling, so walk up the parent chain. Beats both other sources — the cmux tag may be missing
+# entirely, and the hook registry keeps the pre-resume pid after a restart (observed: registry said
+# 25403, long dead, while the live process was 88368).
+own_claude_pid() {
+  local p="$PPID" comm depth=0
+  while [[ -n "$p" && "$p" != "1" && $depth -lt 12 ]]; do
+    comm="$(ps -p "$p" -o comm= 2>/dev/null)"
+    case "$comm" in *claude*) printf '%s' "$p"; return 0 ;; esac
+    p="$(ps -p "$p" -o ppid= 2>/dev/null | tr -d ' ')"
+    depth=$(( depth + 1 ))
+  done
+  return 1
+}
+
+# Pick the first source that yields a pid that is ACTUALLY RUNNING. Storing a stale pid would make
+# the liveness guard fire immediately and declare a healthy session dead — the same false-positive
+# class we are fixing, just arriving from the other direction.
+resolve_armed_pid() {
+  local surf="$1" sid="$2" c
+  for c in "$( [[ "$surf" == "${CMUX_SURFACE_ID:-}" ]] && own_claude_pid )" \
+           "$(session_pid "$sid")" \
+           "$(surface_pid "$surf")"; do
+    [[ -n "$c" ]] && pid_alive "$c" && { printf '%s' "$c"; return 0; }
+  done
+  return 1   # no trustworthy pid: caller must skip the liveness guard rather than invent one
+}
+
+surface_has_claude() {                    # is this surface still hosting a claude_code session?
+  cmuxr top --all --processes --json 2>/dev/null | jq -e --arg s "$1" '
+    [.. | objects | select(.kind=="tag" and .key=="claude_code")]
+    | map({sid: ([.. | objects | select(has("cmux_surface_id")) | .cmux_surface_id] | map(select(.!=null)) | first)})
+    | any(.sid == $s)
+  ' >/dev/null 2>&1
+}
+
+surface_pid() {
+  cmuxr top --all --processes --json 2>/dev/null | jq -r --arg s "$1" '
+    [.. | objects | select(.kind=="tag" and .key=="claude_code")]
+    | map({pid: .pid, sid: ([.. | objects | select(has("cmux_surface_id")) | .cmux_surface_id] | map(select(.!=null)) | first)})
+    | map(select(.sid == $s)) | .[0].pid // empty
+  ' 2>/dev/null
+}
+
+# ---- input injection ---------------------------------------------------------------------------
+# Clear the input box. VERIFIED: ctrl+u / ctrl+w / escape do NOT clear Claude Code's input box —
+# text accumulates. Only backspace works. Stale text would turn "/compact" into "JUNK/compact",
+# so this runs before every submit. Backspace on an empty box is a harmless no-op.
+clear_input() {
+  local surf="$1" n line len i
+  line="$(cmuxr read-screen --surface "$surf" --lines 30 2>/dev/null | grep -E '^❯' | tail -1)"
+  len=${#line}
+  n=$(( len + 24 )); (( n < 24 )) && n=24; (( n > 400 )) && n=400
+  for (( i = 0; i < n; i++ )); do "$CMUX_BIN" send-key --surface "$surf" backspace >/dev/null 2>&1; done
+}
+
+# Current contents of the input line (empty string when the box is empty).
+input_line() {
+  cmuxr read-screen --surface "$1" --lines 30 2>/dev/null \
+    | grep -E '^❯' | tail -1 | sed 's/^❯[[:space:]]*//; s/[[:space:]]*$//'
+}
+
+# Type text and submit, verifying BOTH halves at the keystroke level.
+#
+# Why this is not just "send then press enter": a session that has just respawned is still
+# replaying its restored conversation, and during that window the pane accepts the bracketed paste
+# into its buffer but drops the Enter. The text then sits in the box forever. Transcript-level
+# verification does eventually notice, but only after a whole SEND_VERIFY_SECS window, and it cannot
+# tell our Enter from a human pressing Enter to rescue us — which is exactly how a real refresh
+# reported success for a keypress the operator had to make by hand.
+#
+# So: after typing, confirm our text is actually in the box (proves the pane is taking input at
+# all); after Enter, confirm the box emptied (proves the submit registered). A dropped Enter is now
+# caught in seconds and retried without retyping.
+submit() {
+  local surf="$1" text="$2"
+  local probe attempt line
+  # a distinctive prefix of our own text, so we never act on something the user typed
+  probe="$(printf '%s' "$text" | head -1 | cut -c1-24)"
+
+  clear_input "$surf"
+  cmuxr send --surface "$surf" "$text" >/dev/null 2>&1 || return 1
+
+  # Wait for the paste to actually land. Scale with length: a long prompt streams in.
+  local settle=$(( ${#text} / 400 + 1 )); (( settle > 6 )) && settle=6
+  for attempt in 1 2 3 4 5 6; do
+    sleep "$settle"
+    line="$(input_line "$surf")"
+    case "$line" in *"$probe"*) break ;; esac
+    (( attempt == 6 )) && { log "WARN typed text never appeared in the input box; pane not accepting input"; return 1; }
+  done
+
+  # Press Enter until the box empties. Re-pressing is safe: if the first Enter did land, the box is
+  # already empty and we stop without sending a stray key.
+  for attempt in 1 2 3 4 5; do
+    cmuxr send-key --surface "$surf" enter >/dev/null 2>&1 || return 1
+    sleep 2
+    line="$(input_line "$surf")"
+    case "$line" in
+      *"$probe"*) log "WARN Enter did not register (attempt $attempt/5); text still in the box, re-pressing" ;;
+      *) return 0 ;;   # box no longer holds our text: submitted
+    esac
+  done
+  log "WARN box still holds our text after 5 Enter presses"
+  return 1
+}
+
+# Inject <text> and keep re-injecting until the transcript proves it was consumed.
+# This is the heart of the design: no readiness detection, just proof-or-retry.
+submit_until_seen() {
+  local surf="$1" f="$2" off="$3" text="$4" needle="$5" label="$6"
+  local attempt waited
+  for (( attempt = 1; attempt <= SEND_ATTEMPTS; attempt++ )); do
+    handle_dialogs "$surf"
+    # If submit() could not even get the text in and submitted, there is nothing to wait for.
+    # Retry promptly instead of burning a whole SEND_VERIFY_SECS window on a keystroke we know
+    # never landed — this is what made a dropped Enter cost 45s of dead time on a restarted pane.
+    if ! submit "$surf" "$text"; then
+      log "WARN $label injection did not register on attempt $attempt/$SEND_ATTEMPTS; retrying shortly"
+      sleep "$POLL"
+      continue
+    fi
+    waited=0
+    while (( waited < SEND_VERIFY_SECS )); do
+      sleep "$POLL"; waited=$(( waited + POLL ))
+      if saw_user_text "$f" "$off" "$needle"; then
+        log "OK $label consumed (attempt $attempt, ${waited}s)"
+        return 0
+      fi
+      handle_dialogs "$surf"
+    done
+    log "WARN $label not consumed on attempt $attempt/$SEND_ATTEMPTS; re-injecting"
+  done
+  log "FAIL $label never consumed after $SEND_ATTEMPTS attempts"
+  return 1
+}
+
+# Deterministically answer the small set of known, safe blocking dialogs. We do NOT blanket-press
+# Enter: a tool-permission prompt must never be auto-approved by a refresh watchdog.
+#
+# The trust dialog needs special care. Its option ORDER AND DEFAULT VARY between releases — observed
+# both "❯ 1. Yes, I trust this folder / 2. No, exit" and "❯ No, exit / Yes, I trust this folder".
+# Pressing Enter on whatever happens to be highlighted can therefore EXIT the session. So we move
+# the selection onto the affirmative line, confirm it is selected, and only then press Enter. If we
+# cannot get it there, we refuse to guess and notify instead.
+handle_dialogs() {
+  local surf="$1" screen i sel
+  screen="$(cmuxr read-screen --surface "$surf" --lines 40 2>/dev/null)"
+  [[ -z "$screen" ]] && return 0
+
+  if grep -qE 'trust this folder|trust the files in this folder' <<<"$screen"; then
+    for i in 1 2 3 4; do
+      sel="$(cmuxr read-screen --surface "$surf" --lines 40 2>/dev/null | grep -E '^[[:space:]]*❯' | tail -1)"
+      if grep -qiE 'trust this folder|trust the files' <<<"$sel"; then
+        log "dialog: trust prompt, affirmative option confirmed selected; accepting"
+        cmuxr send-key --surface "$surf" enter >/dev/null 2>&1
+        sleep 2
+        return 0
+      fi
+      cmuxr send-key --surface "$surf" down >/dev/null 2>&1
+      sleep 1
+    done
+    log "WARN trust dialog present but could not select the affirmative option; NOT guessing"
+    notify_fail "$surf" "self-cycle: a folder-trust dialog is blocking this pane and could not be answered safely. Please answer it."
+    return 1
+  fi
+
+  # "Resume from summary?" defaults to the recommended option, so Enter is safe here.
+  if grep -q 'Resume from summary' <<<"$screen"; then
+    log "dialog: answering Resume-from-summary with enter"
+    cmuxr send-key --surface "$surf" enter >/dev/null 2>&1
+    sleep 2
+  fi
+}
+
+# ---- phases ------------------------------------------------------------------------------------
+do_compact() {
+  local surf="$1" f="$2" off="$3" prompt="$4" nonce="$5" armed_pid="${6:-}" outcome="compacted"
+  if ! submit_until_seen "$surf" "$f" "$off" "/compact" "/compact" "compact-command"; then
+    outcome="compact-not-issued"
+  else
+    local waited=0 done=0 misses=0
+    while (( waited < COMPACT_TIMEOUT )); do
+      sleep "$POLL"; waited=$(( waited + POLL ))
+      if saw_compact_summary "$f" "$off"; then log "compaction completed (${waited}s)"; done=1; break; fi
+      if saw_compact_declined "$f" "$off"; then log "compaction declined by Claude Code (nothing to compact)"; outcome="declined"; done=1; break; fi
+      if saw_compact_error "$f" "$off"; then log "compaction FAILED (Claude Code reported an error); continuing anyway"; outcome="compact-error"; done=1; break; fi
+      # Compaction never restarts the process, so the pid captured at arm time must still be alive.
+      # If we never got a pid (session not registered with cmux), we simply have no liveness signal —
+      # skip the check rather than invent one. An unavailable signal must never abort a healthy run.
+      if [[ -n "$armed_pid" ]]; then
+        if pid_alive "$armed_pid"; then misses=0; else
+          misses=$(( misses + 1 ))
+          if (( misses >= 3 )); then log "WARN claude process $armed_pid is gone during compaction"; outcome="pane-lost"; done=1; break; fi
+        fi
+      fi
+    done
+    (( done == 0 )) && { log "WARN compaction did not finish within ${COMPACT_TIMEOUT}s"; outcome="compact-timeout"; }
+  fi
+  # G2: the continuation prompt is sent on EVERY path, including failures. A session must never be
+  # left sitting idle with no instruction — that is the exact stall this skill exists to prevent.
+  finish "$surf" "$f" "$off" "$prompt" "$nonce" "$outcome"
+}
+
+do_refresh() {
+  local surf="$1" f="$2" off="$3" prompt="$4" nonce="$5" resume="$6"
+  local oldpid; oldpid="$(surface_pid "$surf")"
+  log "respawning surface $surf (old pid=${oldpid:-unknown})"
+  local out rc attempt=1
+  while :; do
+    out="$("$CMUX_BIN" respawn-pane --surface "$surf" --command "$resume" 2>&1)"; rc=$?
+    if [[ $rc -eq 0 ]]; then break; fi
+    if grep -qi 'background agent' <<<"$out"; then
+      log "FAIL surface hosts a background agent; respawn is impossible. Not retrying."
+      notify_fail "$surf" "self-refresh aborted: this pane hosts a background agent and cannot be respawned."
+      finish "$surf" "$f" "$off" "$prompt" "$nonce" "background-agent"
+      return 1
+    fi
+    log "WARN respawn attempt $attempt failed: $out"
+    (( attempt >= 3 )) && { notify_fail "$surf" "self-refresh: respawn-pane failed 3x: $out"; finish "$surf" "$f" "$off" "$prompt" "$nonce" "respawn-failed"; return 1; }
+    attempt=$(( attempt + 1 )); sleep 5
+  done
+
+  # Wait for a NEW claude process on this surface (pid changed). Healing: if the pane fell back to a
+  # bare shell, re-issue the respawn rather than waiting out the clock.
+  # If cmux exposes no claude_code tag for this surface at all (hook integration absent or stale),
+  # pid-change detection is simply unavailable. That must NOT cost us the full restart timeout:
+  # injection is verified against the transcript anyway, and keystrokes sent to a not-yet-ready TUI
+  # are harmless no-ops that the retry loop absorbs. So shorten the wait and proceed to injection.
+  local budget="$RESTART_TIMEOUT"
+  [[ -z "$oldpid" ]] && { budget=30; log "no claude_code tag for this surface; pid detection unavailable, using ${budget}s settle wait"; }
+  local waited=0 newpid="" respawns=0
+  while (( waited < budget )); do
+    sleep "$POLL"; waited=$(( waited + POLL ))
+    handle_dialogs "$surf"
+    newpid="$(surface_pid "$surf")"
+    if [[ -n "$newpid" && "$newpid" != "$oldpid" ]]; then log "new session registered pid=$newpid (${waited}s)"; break; fi
+    newpid=""
+    if [[ -n "$oldpid" ]] && (( waited % 45 == 0 )) && ! surface_has_claude "$surf" && (( respawns < 2 )); then
+      respawns=$(( respawns + 1 ))
+      log "healing: pane has no claude session at ${waited}s; re-respawning (attempt $respawns/2)"
+      cmuxr respawn-pane --surface "$surf" --command "$resume" >/dev/null 2>&1
+    fi
+  done
+  [[ -z "$newpid" ]] && log "no confirmed new pid within ${budget}s; proceeding to verified injection anyway"
+  finish "$surf" "$f" "$off" "$prompt" "$nonce" "$([[ -n "$newpid" ]] && echo restarted || echo restart-unconfirmed)"
+}
+
+# Send the continuation prompt, prove it landed, and prove the session actually moved.
+finish() {
+  local surf="$1" f="$2" off="$3" prompt="$4" nonce="$5" outcome="$6"
+  # After a refresh the session id is unchanged (verified: --resume reuses the same id and appends to
+  # the same transcript), so the offset cursor stays valid. Re-resolve defensively anyway.
+  [[ -f "$f" ]] || { local sid; sid="$(resolve_session "$surf")"; [[ -n "$sid" ]] && f="$(resolve_transcript "$sid")"; }
+  if [[ ! -f "$f" ]]; then
+    log "FAIL cannot locate transcript; injecting continuation blind"
+    submit "$surf" "$prompt"
+    notify_fail "$surf" "self-cycle: continuation sent but could not be verified (no transcript)."
+    return 1
+  fi
+  local full="$prompt
+
+[self-cycle:$nonce]"
+  if ! submit_until_seen "$surf" "$f" "$off" "$full" "$nonce" "continuation-prompt"; then
+    notify_fail "$surf" "self-cycle: the continuation prompt could not be delivered. Session may be idle — check it."
+    log "TERMINAL outcome=$outcome continuation=UNDELIVERED"
+    return 1
+  fi
+  # Prove it didn't just sit in the box: the session must actually produce an assistant turn.
+  local waited=0
+  while (( waited < MOVED_TIMEOUT )); do
+    sleep "$POLL"; waited=$(( waited + POLL ))
+    if saw_assistant_after "$f" "$off"; then
+      log "TERMINAL outcome=$outcome continuation=DELIVERED session=WORKING (${waited}s)"
+      return 0
+    fi
+  done
+  log "WARN continuation landed but no assistant turn within ${MOVED_TIMEOUT}s"
+  notify_fail "$surf" "self-cycle: continuation prompt was accepted but the session has not started working."
+  log "TERMINAL outcome=$outcome continuation=DELIVERED session=UNCONFIRMED"
+  return 1
+}
+
+# ---- subcommands -------------------------------------------------------------------------------
+cmd_arm() {
+  local mode="$1"; shift
+  local prompt="${1:-$DEFAULT_PROMPT}"
+  # Resolve cmux BEFORE anything else. Arming a watchdog that cannot reach cmux is strictly worse
+  # than refusing: the session would end its turn expecting a continuation that can never arrive.
+  local bin; bin="$(resolve_cmux)" || {
+    echo "SELFCYCLE_ABORT no working cmux binary found (tried PATH, /opt/homebrew, /usr/local, /Applications) — refusing to arm a watchdog that cannot inject" >&2
+    return 1
+  }
+  CMUX_BIN="$bin"
+
+  local surf="${SELFCYCLE_SURFACE:-${CMUX_SURFACE_ID:-}}"
+  [[ -z "$surf" ]] && { echo "SELFCYCLE_ABORT no CMUX_SURFACE_ID — this session is not in a cmux pane" >&2; return 1; }
+
+  # cmux also hosts NON-TERMINAL agent surfaces (--type agent-session --renderer react). Keystroke
+  # injection cannot reach those at all, so refuse up front rather than flail against them.
+  local probe; probe="$("$CMUX_BIN" read-screen --surface "$surf" --lines 2 2>&1)"
+  if grep -qi 'not a terminal' <<<"$probe"; then
+    echo "SELFCYCLE_ABORT surface $surf is not a terminal (native agent surface) — keystroke injection is impossible here" >&2
+    return 1
+  fi
+
+  local sid; sid="$(resolve_session "$surf")"
+  [[ -z "$sid" ]] && { echo "SELFCYCLE_ABORT cannot resolve session id for surface $surf" >&2; return 1; }
+  local f; f="$(resolve_transcript "$sid")"
+  [[ -z "$f" || ! -f "$f" ]] && { echo "SELFCYCLE_ABORT cannot locate transcript for session $sid" >&2; return 1; }
+
+  local resume=""
+  if [[ "$mode" == "refresh" ]]; then
+    resume="$("$CMUX_BIN" surface resume show --surface "$surf" 2>/dev/null)"
+    if [[ -z "$resume" || "$resume" == "No resume binding" ]]; then
+      echo "SELFCYCLE_ABORT no cmux resume binding for surface $surf — respawning would DESTROY this conversation" >&2
+      return 1
+    fi
+  fi
+
+  mkdir -p "$STATE"
+  local lock="$STATE/$surf.lock"
+  if ! mkdir "$lock" 2>/dev/null; then
+    local age; age=$(( $(now) - $(stat -f %m "$lock" 2>/dev/null || now) ))
+    if (( age < DEADLINE_SECS )); then
+      echo "SELFCYCLE_ABORT another self-cycle is already armed for this surface (${age}s ago)" >&2
+      return 1
+    fi
+    rmdir "$lock" 2>/dev/null; mkdir "$lock" 2>/dev/null || { echo "SELFCYCLE_ABORT lock contention" >&2; return 1; }
+  fi
+
+  # bash 3.2 (what macOS ships at /bin/bash, and what the detached watchdog runs) has no ${var^^}
+  # If arm dies after taking the lock but before the watchdog is running, the lock must not leak —
+  # a stuck lock blocks every future self-cycle on this surface for the whole deadline window.
+  trap 'rmdir "$lock" 2>/dev/null' EXIT
+
+  local nonce="SELFCYCLE-$(printf %s "$mode" | tr "[:lower:]" "[:upper:]")-$(now)-$RANDOM"
+  local off; off="$(tx_size "$f")"
+  local env="$STATE/$surf.json"
+  local armed_pid; armed_pid="$(resolve_armed_pid "$surf" "$sid")" || armed_pid=""
+  jq -n --arg m "$mode" --arg s "$surf" --arg sid "$sid" --arg f "$f" --argjson off "$off" \
+        --arg n "$nonce" --arg p "$prompt" --arg r "$resume" --argjson t "$(now)" \
+        --arg bin "$CMUX_BIN" --arg pid "$armed_pid" \
+    '{mode:$m, surface:$s, session_id:$sid, transcript:$f, offset:$off, nonce:$n, prompt:$p, resume:$r, armed_at:$t, cmux_bin:$bin, armed_pid:$pid}' \
+    > "$env"
+
+  # Detach so the watchdog outlives this session. VERIFIED: a double-forked nohup child reparented to
+  # launchd, with no CMUX_* env at all, still reaches the cmux socket.
+  ( nohup env -i HOME="$HOME" PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$HOME/bin" \
+      SELFCYCLE_CMUX_BIN="$CMUX_BIN" \
+      SELFCYCLE_ENV="$env" SELFCYCLE_LOG="$LOG" \
+      bash "$SELF" watch "$env" >/dev/null 2>&1 & ) &
+
+  trap - EXIT   # watchdog now owns the lock and releases it in cmd_watch's own trap
+  log "ARMED mode=$mode surface=$surf session=$sid offset=$off nonce=$nonce"
+  echo "SELFCYCLE_ARMED mode=$mode surface=$surf fires_in=${ARM_DELAY}s log=$LOG"
+  echo "SELFCYCLE_NONCE $nonce"
+  return 0
+}
+
+cmd_watch() {
+  local env="$1"
+  [[ -f "$env" ]] || { log "FAIL envelope missing: $env"; return 1; }
+  local mode surf sid f off nonce prompt resume
+  mode="$(jq -r .mode "$env")";      surf="$(jq -r .surface "$env")"
+  sid="$(jq -r .session_id "$env")"; f="$(jq -r .transcript "$env")"
+  off="$(jq -r .offset "$env")";     nonce="$(jq -r .nonce "$env")"
+  prompt="$(jq -r .prompt "$env")";  resume="$(jq -r .resume "$env")"
+  local armed_pid; armed_pid="$(jq -r '.armed_pid // ""' "$env")"
+  # Prefer the binary proven working at arm time; re-resolve if it has since gone stale.
+  local baked; baked="$(jq -r '.cmux_bin // ""' "$env")"
+  if [[ -n "$baked" && -x "$baked" && "$("$baked" ping 2>/dev/null)" == "PONG" ]]; then
+    CMUX_BIN="$baked"
+  elif CMUX_BIN="$(resolve_cmux)"; then
+    log "WARN baked cmux path stale; re-resolved to $CMUX_BIN"
+  else
+    log "FAIL no working cmux binary; cannot inject. Session will NOT be driven."
+    return 1
+  fi
+  local lock="$STATE/$surf.lock"
+
+  # G5: absolute deadline. A watchdog that can run forever is itself a failure mode.
+  ( sleep "$DEADLINE_SECS"; kill -TERM $$ 2>/dev/null ) &
+  local reaper=$!
+  # Expand $lock NOW, not when the trap fires: by then cmd_watch's locals are out of scope, and under
+  # `set -u` the unset expansion aborts the trap so the lock dir is never removed — every clean run
+  # leaked its lock and blocked the next self-cycle on that surface.
+  trap 'rmdir "'"$lock"'" 2>/dev/null; kill '"$reaper"' 2>/dev/null' EXIT
+
+  sleep "$ARM_DELAY"   # let the caller finish its turn; injection mid-turn is safe but tidier after
+  log "WATCH start mode=$mode surface=$surf session=$sid"
+  local rc=0
+  case "$mode" in
+    compact) do_compact "$surf" "$f" "$off" "$prompt" "$nonce" "$armed_pid" ;;
+    refresh) do_refresh "$surf" "$f" "$off" "$prompt" "$nonce" "$resume" ;;
+    *) log "FAIL unknown mode $mode"; return 1 ;;
+  esac
+  rc=$?
+  # Retire the envelope on success. A completed cycle that leaves its envelope behind is later
+  # mistaken by `doctor` for an orphan and re-armed against a pane that may no longer exist.
+  (( rc == 0 )) && rm -f "$env"
+  return $rc
+}
+
+cmd_status() {
+  local surf="${SELFCYCLE_SURFACE:-${CMUX_SURFACE_ID:-}}"
+  if [[ -d "$STATE/$surf.lock" ]]; then echo "ACTIVE self-cycle armed for $surf"; else echo "IDLE no self-cycle armed for $surf"; fi
+  [[ -f "$STATE/$surf.json" ]] && jq -c '{mode, nonce, armed_at}' "$STATE/$surf.json"
+  echo "--- last log lines ---"; tail -15 "$LOG" 2>/dev/null
+}
+
+cmd_abort() {
+  local surf="${SELFCYCLE_SURFACE:-${CMUX_SURFACE_ID:-}}"
+  rmdir "$STATE/$surf.lock" 2>/dev/null && echo "ABORTED lock released for $surf" || echo "nothing armed for $surf"
+}
+
+# Finish an orphaned cycle (watchdog died: machine slept, launchd reaped it, disk filled).
+cmd_doctor() {
+  local env found=0
+  for env in "$STATE"/*.json; do
+    [[ -f "$env" ]] || continue
+    local surf age; surf="$(jq -r .surface "$env")"; age=$(( $(now) - $(jq -r .armed_at "$env") ))
+    local f off nonce; f="$(jq -r .transcript "$env")"; off="$(jq -r .offset "$env")"; nonce="$(jq -r .nonce "$env")"
+    # No transcript means nothing can be verified and nothing can be re-driven; retire it rather
+    # than re-arm a watchdog that could only fail.
+    if [[ ! -f "$f" ]]; then
+      echo "STALE $surf: transcript is gone (${age}s old) — retiring envelope"
+      rmdir "$STATE/$surf.lock" 2>/dev/null; rm -f "$env"; continue
+    fi
+    if saw_user_text "$f" "$off" "$nonce"; then
+      echo "OK $surf: continuation already delivered (${age}s ago)"; rmdir "$STATE/$surf.lock" 2>/dev/null; rm -f "$env"
+    else
+      echo "ORPHANED $surf: armed ${age}s ago, continuation NOT delivered — re-arming watchdog"
+      found=1
+      ( nohup env -i HOME="$HOME" PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$HOME/bin" \
+      SELFCYCLE_CMUX_BIN="$CMUX_BIN" \
+          bash "$SELF" watch "$env" >/dev/null 2>&1 & ) &
+    fi
+  done
+  (( found == 0 )) && echo "no orphaned self-cycles"
+}
+
+# Sourceable for tests: only dispatch when executed directly.
+if [[ "${BASH_SOURCE[0]}" != "${0}" ]]; then return 0 2>/dev/null || true; fi
+
+case "${1:-}" in
+  compact) shift; cmd_arm compact "$@" ;;
+  refresh) shift; cmd_arm refresh "$@" ;;
+  watch)   shift; cmd_watch "$@" ;;
+  status)  cmd_status ;;
+  abort)   cmd_abort ;;
+  doctor)  cmd_doctor ;;
+  *) echo "usage: selfcycle.sh {compact|refresh} [continuation-prompt] | status | abort | doctor" >&2; exit 2 ;;
+esac

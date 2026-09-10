@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Self-check for selfcycle.sh oracles.
+# Read-only against live state: never injects keystrokes, never respawns a pane, deletes nothing.
+# Fixtures are rewritten in place under state/testfix/ each run.
+# Run: bash ~/.claude/skills/self-cycle/test.sh
+set -uo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/selfcycle.sh"
+
+PASS=0; FAIL=0
+ok()    { printf '  PASS  %s\n' "$1"; PASS=$((PASS+1)); }
+bad()   { printf '  FAIL  %s\n' "$1"; FAIL=$((FAIL+1)); }
+check() { if "${@:2}"; then ok "$1"; else bad "$1"; fi; }
+checkn(){ if "${@:2}"; then bad "$1"; else ok "$1"; fi; }   # expect the predicate to be false
+
+SURF="${CMUX_SURFACE_ID:-}"
+[[ -z "$SURF" ]] && { echo "SKIP: not running inside a cmux pane"; exit 0; }
+
+echo "== cmux binary resolution (defect 1) =="
+BIN="$(resolve_cmux)" && echo "  resolve_cmux -> $BIN" || echo "  resolve_cmux -> <none>"
+check "resolve_cmux finds a working binary" test -n "$BIN"
+check "resolved binary is executable"       test -x "$BIN"
+check "resolved binary answers ping"        test "$("$BIN" ping 2>/dev/null)" = "PONG"
+checkn "the stale hardcoded path is not used" test "$BIN" = "/usr/local/bin/cmux"
+
+echo "== identity resolution =="
+SID="$(resolve_session "$SURF")";  echo "  resolve_session    -> ${SID:-<empty>}"
+TX="$(resolve_transcript "$SID")"; echo "  resolve_transcript -> ${TX:-<empty>}"
+check "session id resolves"  test -n "$SID"
+check "transcript exists"    test -f "$TX"
+check "tx_size is positive"  test "$(tx_size "$TX")" -gt 0
+
+echo "== fixture setup =="
+FIX="$(dirname "${BASH_SOURCE[0]}")/state/testfix"; mkdir -p "$FIX"
+printf '%s\n' '{"type":"user","message":{"content":[{"type":"text","text":"hi"}]}}' \
+              '{"isCompactSummary":true,"type":"user","message":{"content":"summary"}}' > "$FIX/ok.jsonl"
+printf '%s\n' '{"type":"system","subtype":"local_command","content":"<local-command-stdout>Not enough messages to compact.</local-command-stdout>"}' > "$FIX/declined.jsonl"
+printf '%s\n' '{"type":"system","subtype":"local_command","content":"<local-command-stderr>Error during compaction: you have hit your weekly limit</local-command-stderr>"}' > "$FIX/cerr.jsonl"
+printf '%s\n' '{"type":"user","message":{"content":"nothing special"}}' > "$FIX/neither.jsonl"
+
+echo "== transcript oracles: positive =="
+FIRSTUSER="$(tx_new "$TX" 0 | jq -r 'select(.type=="user" and (.isMeta!=true)) | (.message.content // "") | (if type=="array" then (map(.text? // "")|join(" ")) else tostring end)' 2>/dev/null | grep -v '^$' | head -1 | cut -c1-24)"
+echo "  probing for literal: '$FIRSTUSER'"
+check "saw_user_text finds a real user message"  saw_user_text "$TX" 0 "$FIRSTUSER"
+check "saw_assistant_after sees assistant turns" saw_assistant_after "$TX" 0
+
+echo "== transcript oracles: negative (must not false-positive) =="
+checkn "saw_user_text rejects an absent nonce"    saw_user_text "$TX" 0 "SELFCYCLE-NONCE-THAT-CANNOT-EXIST-9999"
+checkn "saw_user_text respects the offset cursor" saw_user_text "$TX" "$(tx_size "$TX")" "$FIRSTUSER"
+
+echo "== liveness oracle: process table, NOT the status pill (defect 2) =="
+# A live session may legitimately have NO cmux claude_code tag - observed on this very session - so
+# "tagged" is not the same as "alive". Assert only that lookups never return garbage.
+checkn "surface_has_claude on a bogus surface" surface_has_claude "00000000-0000-0000-0000-000000000000"
+PID="$(surface_pid "$SURF")";  echo "  surface_pid (tag)      -> ${PID:-<empty, legitimate>}"
+SPID="$(session_pid "$SID")";  echo "  session_pid (registry) -> ${SPID:-<empty>}"
+check "session_pid resolves a pid for this session" test -n "$SPID"
+case "${PID:-0}" in (*[!0-9]*) bad "surface_pid returns empty-or-numeric";; (*) ok "surface_pid returns empty-or-numeric";; esac
+check  "pid_alive true for this shell"      pid_alive "$$"
+OWN="$(own_claude_pid)" || OWN=""; echo "  own_claude_pid (ancestry) -> ${OWN:-<empty>}"
+APID="$(resolve_armed_pid "$SURF" "$SID")" || APID=""; echo "  resolve_armed_pid         -> ${APID:-<empty>}"
+check "own_claude_pid finds this session's process" test -n "$OWN"
+check "own_claude_pid returns a LIVE pid"           pid_alive "$OWN"
+check "resolve_armed_pid returns a LIVE pid"        pid_alive "$APID"
+if [[ -n "$SPID" ]] && ! pid_alive "$SPID"; then
+  echo "  (registry pid $SPID is stale - exercising the skip-stale path)"
+  checkn "a stale registry pid is never chosen" test "$APID" = "$SPID"
+fi
+checkn "pid_alive false for an unused pid"  pid_alive 999999
+checkn "pid_alive false for empty input"    pid_alive ""
+
+echo "== compaction outcome oracles (defect 3) =="
+check  "detects a successful compaction"            saw_compact_summary  "$FIX/ok.jsonl" 0
+check  "detects a declined compaction"              saw_compact_declined "$FIX/declined.jsonl" 0
+check  "detects a FAILED compaction"                saw_compact_error    "$FIX/cerr.jsonl" 0
+checkn "a failed compaction is not a decline"       saw_compact_declined "$FIX/cerr.jsonl" 0
+checkn "a failed compaction is not a summary"       saw_compact_summary  "$FIX/cerr.jsonl" 0
+checkn "a decline is not an error"                  saw_compact_error    "$FIX/declined.jsonl" 0
+checkn "no false compaction on plain traffic"       saw_compact_summary  "$FIX/neither.jsonl" 0
+checkn "no false decline on plain traffic"          saw_compact_declined "$FIX/neither.jsonl" 0
+checkn "no false compaction-error on plain traffic" saw_compact_error    "$FIX/neither.jsonl" 0
+check  "content-block array form is matched"        saw_user_text "$FIX/ok.jsonl" 0 "hi"
+check  "offset past EOF rescans instead of missing" saw_compact_summary "$FIX/ok.jsonl" 999999
+
+echo
+echo "RESULT pass=$PASS fail=$FAIL"
+[[ $FAIL -eq 0 ]]

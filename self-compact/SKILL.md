@@ -1,0 +1,87 @@
+---
+name: self-compact
+description: Make THIS Claude Code session compact its own context and then automatically resume its outstanding work, by arming a detached watchdog that injects /compact into the session's own cmux pane and re-prompts it once compaction finishes. Use when the user asks a session or agent to self-compact, auto-compact, compact itself, compact and keep going, or free up its own context without losing the current task.
+disable-model-invocation: false
+user-invocable: true
+---
+
+# self-compact
+
+Compacts **your own** session, then re-prompts you so the work continues instead of stalling.
+
+## Do this
+
+Write a continuation prompt describing **the actual outstanding work**, then run:
+
+```bash
+~/.claude/skills/self-cycle/selfcycle.sh compact "<continuation prompt>"
+```
+
+The prompt is what future-you wakes up to, so make it specific: name the current task, the next
+concrete step, and anything already finished that must not be redone. A vague prompt is the main
+reason a resumed session dithers. Example:
+
+```bash
+~/.claude/skills/self-cycle/selfcycle.sh compact "Continue the payments-service retry refactor. The dev DB is already bootstrapped and all 18 migrations are applied - do not re-run them. Next step: stage the SECURITY schema change (Order.customerId) separately from the new authz test, then commit each. Do not ask the user what to do next."
+```
+
+**Then end your turn immediately.** Say one sentence telling the user you armed it. Do not start new
+work: anything you do after this races the compaction.
+
+## Reading the result
+
+- `SELFCYCLE_ARMED mode=compact ...` — armed. The watchdog fires in ~8s and runs on its own.
+- `SELFCYCLE_ABORT <reason>` — **nothing was armed.** Tell the user the reason plainly; do not claim
+  the session will compact. Common reasons: not running in a cmux pane, no working `cmux` binary,
+  a cycle already armed for this surface, or the surface is a native (non-terminal) agent surface
+  where keystroke injection is impossible.
+
+Progress and the terminal outcome land in `~/.claude/skills/self-cycle/state/selfcycle.log`.
+
+## What the watchdog does
+
+It runs detached (reparented to launchd), so it survives anything that happens to your turn.
+
+1. Clears the input box, types `/compact`, presses Enter.
+2. Waits for one of three **transcript** signals — not screen text:
+   - a record with `isCompactSummary: true` → compacted
+   - `<local-command-stdout>Not enough messages to compact.` → declined, which is a success
+   - `<local-command-stderr>Error during compaction: ...` → failed, stop waiting immediately
+3. Sends your continuation prompt **on every one of those paths, including failure**, so the session
+   is never left idle with no instruction.
+4. Confirms the prompt was actually consumed (a new `user` record carrying a unique nonce) and that
+   an `assistant` turn followed. If not, it re-injects, up to 8 attempts.
+
+If it still cannot deliver, it fires a `cmux notify` and flashes the pane. It never fails silently.
+
+## Why it does not stall
+
+- **No readiness detection.** It never guesses whether the TUI is ready from footer text, which
+  changes between releases. It injects and then proves the injection was consumed, retrying until
+  it is. Keystrokes sent to a busy or not-yet-ready pane are harmless.
+- Injecting mid-turn is safe: Claude Code **queues** typed text plus Enter and runs it after the
+  current turn. It does not interrupt and is not dropped.
+- Every `cmux` call retries 4x with backoff, because socket writes can transiently fail.
+- A hard 30-minute deadline kills the watchdog; a lock stops two cycles racing on one surface.
+
+## Embedded cmux facts (so you need not load the cmux skill)
+
+- `cmux send --surface <id> <text>` types into a pane; `cmux send-key --surface <id> enter` submits.
+  Both are **focus-independent** — the pane does not need to be focused or the app frontmost.
+- An unknown key name fails loudly (`Error: invalid_params: Unknown key`, exit 1), never silently.
+- A single Enter submits a slash command even with the autocomplete popup open.
+- `ctrl+u`, `ctrl+w`, and `escape` do **not** clear Claude Code's input box; text accumulates. Only
+  `backspace` clears it, which is why the engine backspaces before every submit.
+- The `claude_code` status pill is **not** a liveness signal: it has two writers with different
+  vocabularies and is often missing for a perfectly healthy session. Use the process table.
+
+## Recovery
+
+```bash
+~/.claude/skills/self-cycle/selfcycle.sh status   # is a cycle armed? recent log lines
+~/.claude/skills/self-cycle/selfcycle.sh abort    # release the lock, cancel
+~/.claude/skills/self-cycle/selfcycle.sh doctor   # finish a cycle whose watchdog died
+```
+
+Run `doctor` if a session came back but never got re-prompted — it re-arms any orphaned cycle whose
+continuation was never delivered.

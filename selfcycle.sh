@@ -178,8 +178,35 @@ saw_compact_declined() {
       | grep -qiE 'Not enough messages to compact|No conversation to compact|Nothing to compact' )
 }
 
-saw_assistant_after() {                   # session actually started working again
+saw_assistant_after() {                   # ANY assistant record past the cursor
   tx_new "$1" "$2" | jq -e 'select(.type=="assistant")' >/dev/null 2>&1
+}
+
+# The session actually started working ON OUR PROMPT: an assistant record POSITIONED AFTER the user
+# record that carries our nonce.
+#
+# WHY THE PLAIN saw_assistant_after IS NOT ENOUGH, and why this was a blocker: finish() gated on
+# `saw_assistant_after "$f" "$off"` where $off is the ARM-TIME transcript size. The arming session
+# always writes its own closing assistant message a few seconds after the arm command returns, so
+# an assistant record sat past $off before the watchdog had injected anything at all. The gate
+# could therefore never fail. Proof from five real runs: every TERMINAL line reported
+# "session=WORKING (3s)" -- 3s is POLL, the very first poll -- including a cycle whose compaction
+# alone took 159s. So the ONE check that separates "the session resumed work" from "the prompt was
+# accepted and then the session sat idle on a rate-limit screen" was decorative, and a genuine
+# stall would have been logged as WORKING with no notify and no flash.
+#
+# Anchoring on the nonce also beats the obvious cheap fix (re-read tx_size after submitting): a
+# session that was still mid-turn when our prompt queued would emit ITS assistant records after
+# such a cursor, which is the same false pass in a smaller window.
+saw_assistant_after_text() {
+  local f="$1" off="$2" needle="$3"
+  ( set +o pipefail
+    tx_new "$f" "$off" \
+      | jq -r --arg n "$needle" '
+          if .type=="user" and ((.message.content // "") | tostring | contains($n)) then "NONCE"
+          elif .type=="assistant" then "ASSIST"
+          else empty end' 2>/dev/null \
+      | awk '/^NONCE$/{seen=1; next} seen && /^ASSIST$/{found=1; exit} END{exit !found}' )
 }
 
 # Ground-truth liveness. The claude_code status pill is NOT a liveness signal: it has two
@@ -549,11 +576,13 @@ finish() {
     log "TERMINAL outcome=$outcome continuation=UNDELIVERED"
     return 1
   fi
-  # Prove it didn't just sit in the box: the session must actually produce an assistant turn.
+  # Prove it didn't just sit in the box: the session must produce an assistant turn AFTER our nonce.
+  # Anchored on the nonce, not on a byte offset -- see saw_assistant_after_text for why a cursor
+  # cannot express this without passing vacuously.
   local waited=0
   while (( waited < MOVED_TIMEOUT )); do
     sleep "$POLL"; waited=$(( waited + POLL ))
-    if saw_assistant_after "$f" "$off"; then
+    if saw_assistant_after_text "$f" "$off" "$nonce"; then
       log "TERMINAL outcome=$outcome continuation=DELIVERED session=WORKING (${waited}s)"
       return 0
     fi
@@ -665,7 +694,14 @@ cmd_watch() {
   local lock="$STATE/$surf.lock"
 
   # G5: absolute deadline. A watchdog that can run forever is itself a failure mode.
-  ( sleep "$DEADLINE_SECS"; kill -TERM $$ 2>/dev/null ) &
+  # Speak BEFORE killing. The EXIT trap releases the lock but writes nothing, so a watchdog that
+  # hit the cap left a log that simply trailed off -- indistinguishable from launchd reaping it, the
+  # machine sleeping, or bash dying, and it misdirects `doctor` into re-arming a cycle that already
+  # spent its whole budget. Logging inside the reaper needs no reasoning about trap semantics.
+  ( sleep "$DEADLINE_SECS"
+    log "FATAL hard deadline ${DEADLINE_SECS}s reached; killing watchdog mid-cycle"
+    notify_fail "$surf" "self-cycle hit its ${DEADLINE_SECS}s deadline and gave up. The session may be idle - check it."
+    kill -TERM $$ 2>/dev/null ) &
   local reaper=$!
   # Expand $lock NOW, not when the trap fires: by then cmd_watch's locals are out of scope, and under
   # `set -u` the unset expansion aborts the trap so the lock dir is never removed — every clean run
@@ -694,9 +730,27 @@ cmd_status() {
   echo "--- last log lines ---"; tail -15 "$LOG" 2>/dev/null
 }
 
+# Releasing the lock is NOT cancelling. The running watchdog never re-reads the lock (only cmd_arm
+# and cmd_status consult it), so the old abort told the operator "ABORTED" and then the watchdog
+# respawned their pane ~8s later anyway, destroying whatever they had moved on to. Worse, with the
+# lock gone a fresh arm succeeded, putting TWO watchdogs on one pane interleaving keystrokes.
+# So: stop the process, retire the envelope, and only then release the lock.
 cmd_abort() {
   local surf="${SELFCYCLE_SURFACE:-${CMUX_SURFACE_ID:-}}"
-  rmdir "$STATE/$surf.lock" 2>/dev/null && echo "ABORTED lock released for $surf" || echo "nothing armed for $surf"
+  local env="$STATE/$surf.json" killed=0 had=0
+  [[ -f "$env" || -d "$STATE/$surf.lock" ]] && had=1
+  # Match the envelope path, which is unique to this surface's watchdog. pkill never signals itself,
+  # and no other process carries this string -- a bare 'selfcycle.sh watch' pattern would match the
+  # aborting command's own pipeline and kill the wrong thing.
+  if pkill -f "watch $env" 2>/dev/null; then killed=1; fi
+  rm -f "$env"
+  rmdir "$STATE/$surf.lock" 2>/dev/null
+  if (( had )); then
+    log "ABORT requested for $surf (watchdog killed=$killed)"
+    echo "ABORTED $surf: watchdog $( ((killed)) && echo killed || echo 'not running' ), envelope retired, lock released"
+  else
+    echo "nothing armed for $surf"
+  fi
 }
 
 # Finish an orphaned cycle (watchdog died: machine slept, launchd reaped it, disk filled).
@@ -706,10 +760,21 @@ cmd_doctor() {
     [[ -f "$env" ]] || continue
     local surf age; surf="$(jq -r .surface "$env")"; age=$(( $(now) - $(jq -r .armed_at "$env") ))
     local f off nonce; f="$(jq -r .transcript "$env")"; off="$(jq -r .offset "$env")"; nonce="$(jq -r .nonce "$env")"
+    local sid_env; sid_env="$(jq -r .session_id "$env")"
     # No transcript means nothing can be verified and nothing can be re-driven; retire it rather
     # than re-arm a watchdog that could only fail.
     if [[ ! -f "$f" ]]; then
       echo "STALE $surf: transcript is gone (${age}s old) — retiring envelope"
+      rmdir "$STATE/$surf.lock" 2>/dev/null; rm -f "$env"; continue
+    fi
+    # Retire on IDENTITY, not just on a missing transcript. A cycle that failed with its transcript
+    # intact left a permanent envelope whose nonce can never appear, so every later doctor run
+    # announced "ORPHANED ... re-arming" and forked a watchdog that failed respawn on a surface
+    # that no longer exists, then typed at nothing for BOX_WAIT_SECS. A vanished surface resolves
+    # to the empty string and so retires here too.
+    local live; live="$(resolve_session "$surf")"
+    if [[ "$live" != "$sid_env" ]]; then
+      echo "STALE $surf: no longer hosts session $sid_env (now '${live:-gone}') — retiring envelope"
       rmdir "$STATE/$surf.lock" 2>/dev/null; rm -f "$env"; continue
     fi
     if saw_user_text "$f" "$off" "$nonce"; then

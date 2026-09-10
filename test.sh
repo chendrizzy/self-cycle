@@ -182,6 +182,47 @@ check  "the log carries the exit code"       grep -q 'rc=3' "$LOG"
 check  "the log carries the error text cmux printed" grep -q 'Workspace not found' "$LOG"
 check  "the warning is one line"             test "$(grep -c 'failed after 4 tries' "$LOG")" -eq 1
 
+echo "== the movement gate must be anchored to the nonce (the vacuous-gate blocker) =="
+# finish() gated on "any assistant record past the arm-time offset". The arming turn writes its own
+# closing assistant message right after the arm command returns, so that record was ALWAYS there
+# before the watchdog injected anything. Five real runs all logged "session=WORKING (3s)" - the
+# first poll - including one whose compaction alone took 159s. The check could not fail.
+NONCE="SELFCYCLE-TEST-NONCE-4242"
+# The vacuous case: an assistant turn, then our nonce, and NO reply after it.
+printf '%s\n' \
+  '{"type":"assistant","message":{"content":[{"type":"text","text":"armed it, ending my turn"}]}}' \
+  "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"continue [self-cycle:$NONCE]\"}]}}" \
+  > "$FIX/before.jsonl"
+# The genuine case: same, plus a real reply after the nonce.
+cp "$FIX/before.jsonl" "$FIX/after.jsonl"
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"picking the work back up"}]}}' >> "$FIX/after.jsonl"
+
+check  "the OLD oracle passes on the vacuous case (this WAS the bug)" saw_assistant_after "$FIX/before.jsonl" 0
+checkn "nonce-anchored: assistant BEFORE the nonce does not count"    saw_assistant_after_text "$FIX/before.jsonl" 0 "$NONCE"
+check  "nonce-anchored: assistant AFTER the nonce does count"         saw_assistant_after_text "$FIX/after.jsonl"  0 "$NONCE"
+checkn "nonce-anchored: absent nonce never passes"                    saw_assistant_after_text "$FIX/after.jsonl"  0 "NONCE-THAT-DOES-NOT-EXIST"
+checkn "nonce-anchored: respects the offset cursor"                   saw_assistant_after_text "$FIX/after.jsonl" "$(tx_size "$FIX/after.jsonl")" "$NONCE"
+
+echo "== abort actually aborts =="
+# Releasing the lock was not cancelling: the watchdog never re-reads it, so the operator was told
+# ABORTED and then had their pane respawned ~8s later anyway. Uses an obviously fake surface id and
+# removes only the files it creates.
+FAKESURF="00000000-TEST-TEST-TEST-000000000000"
+mkdir -p "$STATE/$FAKESURF.lock"
+printf '{"surface":"%s","session_id":"nope"}\n' "$FAKESURF" > "$STATE/$FAKESURF.json"
+OUT="$(SELFCYCLE_SURFACE="$FAKESURF" cmd_abort 2>/dev/null)"
+echo "  abort said: $OUT"
+checkn "abort retires the envelope"           test -f "$STATE/$FAKESURF.json"
+checkn "abort releases the lock"              test -d "$STATE/$FAKESURF.lock"
+case "$OUT" in (*ABORTED*) ok "abort reports what it did";; (*) bad "abort reports what it did";; esac
+OUT2="$(SELFCYCLE_SURFACE="$FAKESURF" cmd_abort 2>/dev/null)"
+case "$OUT2" in (*"nothing armed"*) ok "a second abort says nothing was armed";; (*) bad "a second abort says nothing was armed";; esac
+
+echo "== doctor retires an envelope whose surface moved on =="
+# The retirement predicate, tested WITHOUT running cmd_doctor (which forks watchdogs by design).
+check  "a bogus surface resolves to no session"  test -z "$(resolve_session "$FAKESURF")"
+checkn "and so cannot match an envelope's session id" test "$(resolve_session "$FAKESURF")" = "some-session-id"
+
 echo
 echo "RESULT pass=$PASS fail=$FAIL"
 [[ $FAIL -eq 0 ]]

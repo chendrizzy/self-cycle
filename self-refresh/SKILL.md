@@ -64,7 +64,7 @@ the whole reason a session cannot restart itself synchronously.
    - **keystroke level** — after typing, that the text is really in the input box; after Enter,
      that the box emptied. A just-respawned pane replaying its transcript will accept the paste but
      drop the Enter, and this catches that in seconds and re-presses without retyping.
-   - **transcript level** — a new `user` record carrying a unique nonce, then an `assistant` turn.
+   - **transcript level** — a new `user` record carrying a unique nonce, then an `assistant` turn **positioned after that nonce record**.
    Both layers are needed: the transcript alone cannot tell our Enter from a human's, so
    transcript-only verification once scored an operator's manual rescue as its own success.
 
@@ -98,8 +98,14 @@ Terminal outcome lands in `~/.claude/skills/self-cycle/state/selfcycle.log`.
     treat the readiness wait as the proven cause of that incident; it is correct behaviour on its
     own terms.
 - The continuation prompt is sent on **every** terminal path, including failures.
-- Every `cmux` call retries 4x with backoff; a hard 30-minute deadline bounds the watchdog; a
-  per-surface lock stops two cycles racing.
+- Every `cmux` call retries 4x with backoff, and the wrapper logs its own four-try exhaustion, so
+  "the socket died" is never confused with "the pane ignored our keystrokes".
+- A hard 30-minute deadline bounds the watchdog and **announces itself in the log and by notify
+  before killing**; a per-surface lock stops two cycles racing.
+- `abort` stops the running watchdog and retires the envelope — it does not merely free the lock,
+  which would leave an armed refresh free to respawn your pane ~8s after you cancelled it.
+- `doctor` retires an envelope whose surface no longer hosts that session, rather than re-arming a
+  watchdog that could only fail on a pane that no longer exists.
 - The `cmux` binary is resolved and proven responsive (`cmux ping` → `PONG`) **before** arming, so a
   watchdog that could never inject is refused rather than armed.
 
@@ -124,7 +130,7 @@ Terminal outcome lands in `~/.claude/skills/self-cycle/state/selfcycle.log`.
 
 ```bash
 ~/.claude/skills/self-cycle/selfcycle.sh status   # is a cycle armed? recent log lines
-~/.claude/skills/self-cycle/selfcycle.sh abort    # release the lock, cancel
+~/.claude/skills/self-cycle/selfcycle.sh abort    # really cancel: kill the watchdog, retire state
 ~/.claude/skills/self-cycle/selfcycle.sh doctor   # finish a cycle whose watchdog died
 ```
 

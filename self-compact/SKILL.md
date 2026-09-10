@@ -53,7 +53,7 @@ It runs detached (reparented to launchd), so it survives anything that happens t
    - **keystroke level** — after typing, that the text is really in the input box; after Enter,
      that the box emptied. A just-respawned pane replaying its transcript will accept the paste but
      drop the Enter, and this catches that in seconds and re-presses without retyping.
-   - **transcript level** — a new `user` record carrying a unique nonce, then an `assistant` turn.
+   - **transcript level** — a new `user` record carrying a unique nonce, then an `assistant` turn **positioned after that nonce record**.
    Both layers are needed: the transcript alone cannot tell our Enter from a human's, so
    transcript-only verification once scored an operator's manual rescue as its own success.
 
@@ -71,7 +71,12 @@ If it still cannot deliver, it fires a `cmux notify` and flashes the pane. It ne
 - Injecting mid-turn is safe: Claude Code **queues** typed text plus Enter and runs it after the
   current turn. It does not interrupt and is not dropped.
 - Every `cmux` call retries 4x with backoff, because socket writes can transiently fail.
-- A hard 30-minute deadline kills the watchdog; a lock stops two cycles racing on one surface.
+- A hard 30-minute deadline kills the watchdog, **announcing itself in the log and by notify first**
+  so a death-by-cap is never mistaken for the machine sleeping; a lock stops two cycles racing.
+- `abort` stops the running watchdog (it does not merely free the lock — an armed refresh would
+  otherwise respawn your pane ~8s later regardless) and retires the envelope.
+- `doctor` retires an envelope whose surface no longer hosts that session, instead of re-arming a
+  watchdog that could only fail on a pane that is gone.
 
 ## Embedded cmux facts (so you need not load the cmux skill)
 
@@ -95,7 +100,7 @@ If it still cannot deliver, it fires a `cmux notify` and flashes the pane. It ne
 
 ```bash
 ~/.claude/skills/self-cycle/selfcycle.sh status   # is a cycle armed? recent log lines
-~/.claude/skills/self-cycle/selfcycle.sh abort    # release the lock, cancel
+~/.claude/skills/self-cycle/selfcycle.sh abort    # really cancel: kill the watchdog, retire state
 ~/.claude/skills/self-cycle/selfcycle.sh doctor   # finish a cycle whose watchdog died
 ```
 

@@ -182,6 +182,20 @@ check  "the log carries the exit code"       grep -q 'rc=3' "$LOG"
 check  "the log carries the error text cmux printed" grep -q 'Workspace not found' "$LOG"
 check  "the warning is one line"             test "$(grep -c 'failed after 4 tries' "$LOG")" -eq 1
 
+echo "== log lines must be attributable when two cycles run at once =="
+# One shared log, and only ARMED/WATCH name a surface. A live run had a second session's compact
+# cycle interleaved into the same file; attributing "WARN compact-command not consumed" to the right
+# cycle took arithmetic on each line's elapsed-seconds field. Untagged is the ambiguity.
+LOG="$FIX/tag.log"; : > "$LOG"
+LOG_TAG=""
+log "untagged line"
+check  "with no surface known, the line has no tag" grep -q '^[0-9T:Z-]* untagged line$' "$LOG"
+LOG_TAG="7E0FB2C5"
+log "tagged line"
+check  "once the surface is known, the line carries it" grep -q '\[7E0FB2C5\] tagged line' "$LOG"
+check  "two cycles' lines are told apart by the tag"    test "$(grep -c '\[7E0FB2C5\]' "$LOG")" -eq 1
+LOG_TAG=""
+
 echo "== the movement gate must be anchored to the nonce (the vacuous-gate blocker) =="
 # finish() gated on "any assistant record past the arm-time offset". The arming turn writes its own
 # closing assistant message right after the arm command returns, so that record was ALWAYS there

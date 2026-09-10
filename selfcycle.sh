@@ -40,7 +40,13 @@ DEFAULT_PROMPT='Your session was just cycled by self-cycle (this is an automated
 now() { date +%s; }
 stamp() { date -u +%FT%TZ; }
 LOG="${SELFCYCLE_LOG:-$STATE/selfcycle.log}"
-log() { mkdir -p "$STATE"; printf '%s %s\n' "$(stamp)" "$*" >> "$LOG"; printf '%s\n' "$*" >&2; }
+# Every cycle on the machine appends to ONE log, and only ARMED/WATCH lines name their surface. Two
+# sessions cycling at once therefore interleave progress lines that are individually unattributable:
+# a live run needed timestamp arithmetic against each cycle's elapsed-seconds field to work out whose
+# "WARN compact-command not consumed" was whose. A short surface tag makes the log readable without
+# reconstructing it. Set once the surface is known; empty (and so absent) before that.
+LOG_TAG=""
+log() { mkdir -p "$STATE"; printf '%s %s%s\n' "$(stamp)" "${LOG_TAG:+[$LOG_TAG] }" "$*" >> "$LOG"; printf '%s\n' "$*" >&2; }
 
 # Locate a WORKING cmux binary. Hardcoding a PATH is what broke this: the detached watchdog runs
 # under `env -i`, so it loses the environment that made `cmux` resolvable for its parent, and the
@@ -722,6 +728,7 @@ cmd_watch() {
   sid="$(jq -r .session_id "$env")"; f="$(jq -r .transcript "$env")"
   off="$(jq -r .offset "$env")";     nonce="$(jq -r .nonce "$env")"
   prompt="$(jq -r .prompt "$env")";  resume="$(jq -r .resume "$env")"
+  LOG_TAG="${surf:0:8}"
   local armed_pid; armed_pid="$(jq -r '.armed_pid // ""' "$env")"
   local ws; ws="$(jq -r '.workspace // ""' "$env")"
   [[ -n "$ws" ]] && WS_ARG="--workspace $ws"

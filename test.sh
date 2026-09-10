@@ -432,27 +432,46 @@ eval "$REAL_CMUXR4"
 
 echo "== a prompt taller than the PANE cannot be verified, so it must be refused =="
 # Reading 300 lines deep fixes a box taller than the read window. It does nothing for a box taller
-# than the pane: the marker is then never drawn, and no depth recovers it. MEASURED: surface:25 is
-# 70 lines, surface:12 is 30. The 4403-char prompt that broke made a ~33-line box - fine on the
-# first pane, taller than the whole screen on the second.
+# than the PANE: the marker is then never drawn, and no depth recovers it. MEASURED on three live
+# panes: 150x71 (mine), 137x71 (skynthesis), 93x31 (rig). A fixed chars-per-line constant cannot
+# serve all three - 180 would allow ~3400 chars on the 93x31 pane, which fits about 1300.
 REAL_CMUXR5="$(declare -f cmuxr)"
-PANE_LINES=70
+PANE_ROWS=71; PANE_COLS=150
 cmuxr() {
-  case "$1" in read-screen) for i in $(seq 1 "$PANE_LINES"); do printf 'line %d\n' "$i"; done ;; esac
+  case "$1" in
+    read-screen)
+      # divider FIRST: a trailing empty line (c=0) would be stripped by command substitution and
+      # silently change the row count, making the fallback case untestable.
+      awk -v r="$PANE_ROWS" -v c="$PANE_COLS" 'BEGIN{
+        d=""; for(i=0;i<c;i++) d=d"─"
+        print d
+        for(i=1;i<r;i++) print "line " i }' ;;
+  esac
   return 0
 }
-CHARS_PER_BOX_LINE=180; BOX_CHROME_LINES=12
-B70="$(prompt_budget "$SURF")"
-check  "a 70-line pane yields a budget"            test -n "$B70"
-check  "and it admits the 4403-char prompt"        test "$B70" -ge 4403
-PANE_LINES=30
-B30="$(prompt_budget "$SURF")"
-check  "a 30-line pane yields a smaller budget"    test "$B30" -lt "$B70"
-checkn "and it does NOT admit 4403 chars"          test "$B30" -ge 4403
-check  "the smaller budget is still usable"        test "$B30" -gt 1000
-# An unmeasurable pane must never block a healthy run.
-PANE_LINES=3
+CHARS_PER_BOX_LINE=80; BOX_CHROME_LINES=12
+B_MINE="$(prompt_budget "$SURF")"
+check  "a 150x71 pane yields a budget"              test -n "$B_MINE"
+check  "it admits the 4403-char prompt"             test "$B_MINE" -ge 4403
+check  "and stays under perfect-packing (wrap slack)" test "$B_MINE" -lt $(( (71-12)*150 ))
+PANE_COLS=137
+B_SKY="$(prompt_budget "$SURF")"
+check  "a narrower 137-col pane yields less"        test "$B_SKY" -lt "$B_MINE"
+check  "but still admits 4403 (it really displayed)" test "$B_SKY" -ge 4403
+PANE_ROWS=31; PANE_COLS=93
+B_RIG="$(prompt_budget "$SURF")"
+check  "the 93x31 rig yields far less"              test "$B_RIG" -lt 2000
+checkn "and REFUSES 4403 chars"                     test "$B_RIG" -ge 4403
+checkn "which a fixed 180 constant would have allowed" test "$B_RIG" -ge $(( (31-12)*180 ))
+check  "the rig budget is still usable for a real prompt" test "$B_RIG" -gt 800
+# Width must come from glyph counts, not byte lengths: ─ is 3 bytes and the watchdog has no locale.
+check  "a 150-col divider is not read as 450"       test "$B_MINE" -lt $(( (71-12)*450*3/4 ))
+# Unmeasurable panes must never block a healthy run.
+PANE_ROWS=3
 checkn "a pane too small to measure yields nothing" prompt_budget "$SURF"
+PANE_ROWS=71; PANE_COLS=0
+B_NOCOLS="$(prompt_budget "$SURF")"
+check  "no divider found -> conservative fallback"  test "$B_NOCOLS" -eq $(( (71-12)*80*3/4 ))
 eval "$REAL_CMUXR5"
 
 echo

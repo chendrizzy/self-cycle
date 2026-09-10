@@ -38,7 +38,7 @@ BOX_LINES="${SELFCYCLE_BOX_LINES:-300}"                # read-screen depth; the 
 # recovers it. Panes vary wildly - two live panes measured 70 and 30 lines. Calibrated from the one
 # real failure: 4403 chars occupied ~24 content lines, i.e. ~180 chars per rendered line. That fits
 # a 70-line pane and cannot fit a 30-line one.
-CHARS_PER_BOX_LINE="${SELFCYCLE_CHARS_PER_BOX_LINE:-180}"
+CHARS_PER_BOX_LINE="${SELFCYCLE_CHARS_PER_BOX_LINE:-80}"   # fallback only; real width is measured
 BOX_CHROME_LINES="${SELFCYCLE_BOX_CHROME_LINES:-12}"   # footer, borders and status rows below the box
 BOX_WAIT_SECS="${SELFCYCLE_BOX_WAIT_SECS:-420}"   # wait for a respawned pane to render its input box
 SEND_CHUNK="${SELFCYCLE_SEND_CHUNK:-350}"          # max chars per cmux send; see send_chunked()
@@ -498,12 +498,22 @@ compact_effect_seen() {
 # Largest prompt whose delivery this pane can actually prove. Empty + rc 1 when the pane cannot be
 # measured, because an unavailable measurement must never block a healthy run.
 prompt_budget() {
-  local surf="$1" lines
-  lines="$( ( set +o pipefail
-    cmuxr read-screen --surface "$surf" --lines "$BOX_LINES" 2>/dev/null | wc -l | tr -d ' ' ) )"
-  [[ -z "$lines" ]] && return 1
-  (( lines < BOX_CHROME_LINES + 4 )) && return 1
-  printf '%s' "$(( (lines - BOX_CHROME_LINES) * CHARS_PER_BOX_LINE ))"
+  local surf="$1" screen rows cols
+  screen="$(cmuxr read-screen --surface "$surf" --lines "$BOX_LINES" 2>/dev/null)"
+  [[ -z "$screen" ]] && return 1
+  rows="$(printf '%s\n' "$screen" | wc -l | tr -d ' ')"
+  # Count ─ glyphs on the widest line rather than taking a byte length: ─ is 3 bytes in UTF-8 and
+  # the detached watchdog runs under `env -i` with no locale, so ${#var} and awk length() would
+  # report 450 for a 150-column pane. gsub counts occurrences of the byte sequence, which equals
+  # the character count in any locale.
+  cols="$(printf '%s\n' "$screen" | awk '{n=gsub(/─/,""); if(n>m)m=n} END{print m+0}')"
+  (( rows < BOX_CHROME_LINES + 4 )) && return 1
+  (( cols < 40 )) && cols="$CHARS_PER_BOX_LINE"
+  # 3/4 for wrap slack: MEASURED, 765 chars took 6 rendered lines on a 150-column pane where perfect
+  # packing predicts 5.1 - word wrapping and the box indent cost ~18%. Three real panes measured
+  # 150x71, 137x71 and 93x31, so a fixed chars-per-line constant is not defensible: 180 would have
+  # allowed a 3000-char prompt on the 93x31 pane, which can display about 1300.
+  printf '%s' "$(( (rows - BOX_CHROME_LINES) * cols * 3 / 4 ))"
   return 0
 }
 

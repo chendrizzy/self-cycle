@@ -61,18 +61,22 @@ the whole reason a session cannot restart itself synchronously.
    It deliberately does **not** blanket-press Enter — a tool-permission prompt must never be
    auto-approved by a restart watchdog.
 4. Sends your continuation prompt, then confirms it landed, in **two layers**:
-   - **keystroke level** — it measures what an **empty box looks like on this pane right now**
-     (backspace until the marker line stops changing), then requires two changes: away from that
-     baseline after typing, and away from the typed text after Enter. It never asks "is the box
-     empty", because on this TUI that is not observable: an empty box carries placeholder chrome,
-     and the chrome moves. One run read a lone space back; another read back
+   - **keystroke level** — it proves the payload **positively**: after typing, the box must *start
+     with* the payload's opening characters; after Enter, it must no longer contain them. It never
+     asks "is the box empty", because on this TUI that is not observable — an empty box carries
+     placeholder chrome and the chrome moves. One run read a lone space back; another read back
      `Press up to edit queued messages`, the hint shown once messages are queued — and since our own
-     successful Enter is what queues a message, **success painted the box with what the old check
-     scored as failure**. That cost 2 duplicate `/compact`s and 4 duplicate prompts in one cycle.
-     Because only the short pointer is ever typed, the box stays one or two lines tall and its `❯`
-     marker is always on screen. A just-respawned pane replaying its transcript will accept the
-     paste but drop the Enter, and the changed-away-from-typed check catches that in seconds
-     without retyping.
+     successful Enter is what queues a message, **success painted the box with what an emptiness
+     check scored as failure**. That cost 2 duplicate `/compact`s and 4 duplicate prompts in one
+     cycle. "It changed" is not enough either, in either direction: leftover text sits *ahead* of
+     our payload, so the box changed but holds `JUNK/compact`; and any unrelated repaint after
+     Enter looks like a successful submit. A prefix test catches residue before Enter is ever
+     pressed, and an unreadable box is treated as a failure, never as an empty one — folding those
+     together once fired five blind Enters at a tool-permission dialog. This positive check is
+     possible only because the pointer design caps what is ever typed to `/compact` or a ~290-char
+     pointer, so the opening characters are always on the `❯` line and the box never scrolls. A
+     just-respawned pane replaying its transcript will accept the paste but drop the Enter, and the
+     payload-still-there check catches that in seconds without retyping.
    - **transcript level** — a new `user` record carrying a unique nonce, then an `assistant` turn **positioned after that nonce record**.
    Both layers are needed: the transcript alone cannot tell our Enter from a human's, so
    transcript-only verification once scored an operator's manual rescue as its own success.

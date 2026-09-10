@@ -554,6 +554,103 @@ check  "across the whole attempt budget"                   test "$CALLS" -eq 2
 SEND_ATTEMPTS="$SAVE_ATTEMPTS"; POLL="$SAVE_POLL"
 eval "$REAL_SUBMIT"; eval "$REAL_SAW"; eval "$REAL_DLG"
 
+echo "== a submit must be proven POSITIVELY, never by mere change (review findings) =="
+# All from an adversarial review of the baseline fix, each reproduced against the real functions.
+# The common flaw: "the marker line changed" is satisfied both by our payload arriving and by
+# something unrelated happening, so every relative test had a passed-for-the-wrong-reason mode.
+REAL_CMUXR9="$(declare -f cmuxr)"
+BOX_LINES=300; SEND_CHUNK=350
+CMUX_BIN="$FIX/fakecmux4.sh"; printf '%s\n' '#!/bin/sh' 'exit 0' > "$CMUX_BIN"; chmod +x "$CMUX_BIN"
+
+# F1: clear_input CANNOT see tail deletions - the marker line is the box's FIRST line - so residue
+# can survive it. The payload must not be submitted on top of that residue as "JUNK/compact".
+BOXNOW='❯ JUNK-LEFTOVER'; ENTERS=0; LOG="$FIX/residue.log"; : > "$LOG"
+cmuxr() {
+  case "$1" in
+    read-screen) printf '%s\n' 'chrome' "$BOXNOW" ;;
+    send)        BOXNOW="$BOXNOW$4" ;;         # typing APPENDS, as a real box does
+    send-key)    ENTERS=$((ENTERS+1)) ;;
+  esac
+  return 0
+}
+checkn "submit refuses a box with residue ahead of the payload" submit "$SURF" "/compact"
+check  "and pressed Enter zero times"                          test "$ENTERS" -eq 0
+check  "and said the box holds something else"                 grep -q 'other than our payload' "$LOG"
+
+# F2: an UNREADABLE box is not an empty one. Folding them together fired five blind Enters at a
+# tool-permission dialog whose selected option is "1. Yes" - the one thing this engine must never
+# auto-approve. Zero Enters is the only acceptable answer.
+BOXNOW='❯ '; ENTERS=0; VANISH=0; LOG="$FIX/vanish.log"; : > "$LOG"
+cmuxr() {
+  case "$1" in
+    read-screen) if [ "$VANISH" = 1 ]; then printf '%s\n' 'Do you want to proceed?' '  1. Yes'
+                 else printf '%s\n' 'chrome' "$BOXNOW"; fi ;;
+    send)        VANISH=1 ;;                   # a dialog replaces the box mid-settle
+    send-key)    ENTERS=$((ENTERS+1)) ;;
+  esac
+  return 0
+}
+checkn "submit refuses to press Enter at an unreadable box"    submit "$SURF" "/compact"
+check  "and pressed Enter zero times there too"                test "$ENTERS" -eq 0
+check  "and said it lost sight of the box"                     grep -q 'lost sight of the input box while typing' "$LOG"
+
+# F3: after Enter, "changed away from what we typed" is satisfied by any repaint while the payload
+# is still sitting in the box. That reported a successful submit for an unsent command, which then
+# burned the whole 600s processing budget. The test must be the ABSENCE of our own payload.
+BOXNOW='❯ '; ENTERS=0; LOG="$FIX/repaint.log"; : > "$LOG"
+cmuxr() {
+  case "$1" in
+    read-screen) printf '%s\n' 'chrome' "$BOXNOW" ;;
+    send)        BOXNOW="$BOXNOW$4" ;;
+    send-key)    ENTERS=$((ENTERS+1)); BOXNOW="$BOXNOW~" ;;   # repaints, payload still present
+  esac
+  return 0
+}
+checkn "an unrelated repaint is not a successful submit"        submit "$SURF" "/compact"
+check  "so it kept re-pressing Enter"                          test "$ENTERS" -eq 5
+
+# And the honest success case still succeeds: payload gone from the box after one Enter.
+BOXNOW='❯ '; ENTERS=0; LOG="$FIX/good.log"; : > "$LOG"
+cmuxr() {
+  case "$1" in
+    read-screen) printf '%s\n' 'chrome' "$BOXNOW" ;;
+    send)        BOXNOW="$BOXNOW$4" ;;
+    send-key)    ENTERS=$((ENTERS+1)); BOXNOW='❯ Press up to edit queued messages' ;;
+  esac
+  return 0
+}
+check  "a real submit still succeeds on the first Enter"       submit "$SURF" "/compact"
+check  "with exactly one Enter"                                test "$ENTERS" -eq 1
+eval "$REAL_CMUXR9"
+
+# F4: the compact phase's needle is the literal "/compact", which any operator message could
+# contain, and tx_new rescans the whole file when the transcript shrank. It must not stand in for
+# proof of delivery. The effect oracle is strictly better evidence and already covers that phase.
+REAL_SUBMIT2="$(declare -f submit)"; REAL_SAW2="$(declare -f saw_user_text)"; REAL_DLG2="$(declare -f handle_dialogs)"
+SAVE_A2="$SEND_ATTEMPTS"; SAVE_P2="$POLL"
+CALLS=0
+submit()         { CALLS=$((CALLS+1)); return 1; }
+handle_dialogs() { :; }
+saw_user_text()  { return 0; }      # a stray "/compact" IS present in the transcript
+no_effect()      { return 1; }      # but no compaction actually happened
+SEND_ATTEMPTS=2; POLL=1; LOG="$FIX/needle.log"; : > "$LOG"
+checkn "a non-unique needle cannot stand in for delivery"      submit_until_seen "$SURF" /dev/null 0 "/compact" "/compact" "compact-command" "" no_effect
+check  "so it still retried"                                   test "$CALLS" -eq 2
+checkn "and never claimed it already landed"                   grep -q 'already landed' "$LOG"
+SEND_ATTEMPTS="$SAVE_A2"; POLL="$SAVE_P2"
+eval "$REAL_SUBMIT2"; eval "$REAL_SAW2"; eval "$REAL_DLG2"
+
+# F5: a zero or non-numeric batch makes clear_input a no-op that still reports success, and on
+# bash 3.2 a non-number aborts the shell outright inside (( )) - a silent death under `env -i`.
+ENGINE="$(dirname "${BASH_SOURCE[0]}")/selfcycle.sh"
+# $0 must NOT be the engine path: the file dispatches when BASH_SOURCE[0] == $0, and would exit 2
+# on the usage branch before printing anything.
+probe_batch() { SELFCYCLE_CLEAR_BATCH="$1" bash -c 'source "$1" >/dev/null 2>&1; printf "%s" "$CLEAR_BATCH"' probe "$ENGINE"; }
+check  "CLEAR_BATCH=0 is refused"                              test "$(probe_batch 0)" = "200"
+check  "a non-numeric CLEAR_BATCH is refused"                  test "$(probe_batch abc)" = "200"
+check  "an empty CLEAR_BATCH falls back"                       test "$(probe_batch '')" = "200"
+check  "but a real value is honoured"                          test "$(probe_batch 50)" = "50"
+
 echo
 echo "RESULT pass=$PASS fail=$FAIL"
 [[ $FAIL -eq 0 ]]

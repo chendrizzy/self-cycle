@@ -32,8 +32,11 @@ RESTART_TIMEOUT="${SELFCYCLE_RESTART_TIMEOUT:-240}"    # wait for a respawned se
 MOVED_TIMEOUT="${SELFCYCLE_MOVED_TIMEOUT:-180}"        # wait for the session to actually start working
 DEADLINE_SECS="${SELFCYCLE_DEADLINE_SECS:-1800}"       # absolute cap; watchdog always exits by this
 ARM_DELAY="${SELFCYCLE_ARM_DELAY:-8}"                  # let the caller finish its turn first
-BOX_LINES="${SELFCYCLE_BOX_LINES:-300}"
-CLEAR_BATCH="${SELFCYCLE_CLEAR_BATCH:-200}"   # backspaces per clearing round                # read-screen depth; the box grows with its text
+BOX_LINES="${SELFCYCLE_BOX_LINES:-300}"   # read-screen depth; the box grows with its text
+# Backspaces per clearing round. 0 or a non-number would make clear_input a no-op that still
+# reports success, and on bash 3.2 a non-number aborts the shell outright inside (( )).
+CLEAR_BATCH="${SELFCYCLE_CLEAR_BATCH:-200}"
+[[ "$CLEAR_BATCH" =~ ^[1-9][0-9]*$ ]] || CLEAR_BATCH=200
 BOX_WAIT_SECS="${SELFCYCLE_BOX_WAIT_SECS:-420}"   # wait for a respawned pane to render its input box
 SEND_CHUNK="${SELFCYCLE_SEND_CHUNK:-350}"          # max chars per cmux send; see send_chunked()
 POLL="${SELFCYCLE_POLL:-3}"
@@ -484,31 +487,62 @@ submit() {
   }
   send_chunked "$surf" "$text" || return 1
 
-  # Verify by TRANSITION against that baseline. Two independent things break absolute content tests
-  # here: a tall box SCROLLS, so its marker line shows a MIDDLE portion and the opening characters
-  # may be off screen entirely; and an empty box is not blank, it carries chrome. A baseline
-  # comparison is immune to both, because the chrome appears on both sides of the comparison.
+  # Verify POSITIVELY: the box must START with our payload's opening characters.
+  #
+  # "It changed from the baseline" is too weak in both directions. Residue that survived clearing
+  # sits AHEAD of our text, so the box changed but holds "JUNK/compact" — and clear_input cannot
+  # detect that residue, because the marker line is the box's FIRST line while backspace deletes
+  # from the TAIL, so deleting from a multi-line box can leave that line byte-identical. Checking a
+  # prefix here catches the residue at the only moment that matters: before Enter. It also refuses
+  # a chrome repaint that merely differs from the baseline.
+  #
+  # This is safe ONLY because the pointer design caps what we ever type: "/compact" or a ~290-char
+  # fixed-shape pointer. Both fit the box without scrolling, so the opening characters are on the
+  # marker line. A payload long enough to scroll the box would move them off it — that is why the
+  # engine never types the prompt itself.
+  local probe
+  probe="$(printf '%s' "$text" | LC_ALL=C tr -cd '\41-\176' | cut -c1-24)"
+  [[ -n "$probe" ]] || {
+    log "WARN payload has no visible ASCII to verify against; refusing to inject blind"
+    return 1
+  }
   local settle=$(( ${#text} / 400 + 1 )); (( settle > 6 )) && settle=6
   typed=""
   for attempt in 1 2 3 4 5 6; do
     sleep "$settle"
-    cur="$(box_significant "$surf")" || cur=""
-    if [[ "$cur" != "$base" ]]; then typed="$cur"; break; fi
+    # An unreadable box is NOT an empty one. Folding the two together let the gate pass with
+    # nothing on screen and then fired five blind Enters — at a tool-permission dialog whose
+    # selected option is "1. Yes", which is the one thing this engine must never auto-approve.
+    cur="$(box_significant "$surf")" || {
+      log "WARN lost sight of the input box while typing; refusing to press Enter blind"
+      return 1
+    }
+    [[ "$cur" == "$probe"* ]] && { typed="$cur"; break; }
     (( attempt == 6 )) && {
-      log "WARN box unchanged after typing ${#text} chars; marker line still [$(box_state "$surf")]; screen was: $(screen_excerpt "$surf" 4)"
+      if [[ "$cur" != "$base" ]]; then
+        log "WARN box holds something other than our payload (residue ahead of it?); marker line [$(box_state "$surf")]; screen was: $(screen_excerpt "$surf" 4)"
+      else
+        log "WARN box unchanged after typing ${#text} chars; marker line still [$(box_state "$surf")]; screen was: $(screen_excerpt "$surf" 4)"
+      fi
       return 1
     }
   done
 
-  # Press Enter until the box stops showing what we typed. Re-pressing is safe: once the first Enter
-  # lands the box no longer matches and we stop without sending a stray key. The test is "changed
-  # away from the typed state", NOT "is empty" — a submit that queues a message repaints the box
-  # with a queued-messages hint, and demanding emptiness scored that as five dropped Enters.
+  # Press Enter until our payload is GONE from the box. Re-pressing is safe: once the first Enter
+  # lands the payload is no longer there and we stop without sending a stray key. The test is the
+  # ABSENCE of our own probe, not "is empty" — a submit that queues a message repaints the box with
+  # a queued-messages hint, and demanding emptiness scored that as five dropped Enters. Nor is it
+  # "changed from what we typed": any unrelated repaint satisfies that, which would report a
+  # successful submit for a payload still sitting in the box and then wait out the whole
+  # processing budget on it.
   for attempt in 1 2 3 4 5; do
     cmuxr send-key --surface "$surf" enter >/dev/null 2>&1 || return 1
     sleep 2
-    cur="$(box_significant "$surf")" || cur=""
-    [[ "$cur" != "$typed" ]] && return 0
+    cur="$(box_significant "$surf")" || {
+      log "WARN lost sight of the input box after Enter; not pressing again"
+      return 1
+    }
+    [[ "$cur" != *"$probe"* ]] && return 0
     log "WARN Enter did not clear the box (attempt $attempt/5); text still in it, re-pressing"
   done
   log "WARN box still holds the typed text after 5 Enter presses; marker line held [$(box_state "$surf")]; screen was: $(screen_excerpt "$surf" 4)"
@@ -560,7 +594,14 @@ submit_until_seen() {
         log "OK $label took effect even though submit reported failure (attempt $attempt); not re-injecting"
         return 0
       fi
-      if saw_user_text "$f" "$off" "$needle"; then
+      # Only the continuation prompt carries a needle unique to this cycle. The compact phase's is
+      # the literal "/compact", which any operator message after the offset could contain — and
+      # tx_new rescans the WHOLE file when the transcript shrank. Trusting it here would report
+      # "already landed" for a command we never delivered. Whenever an effect oracle exists it is
+      # strictly better evidence, so skip the needle entirely in that case. And a TRUNCATED arrival
+      # is not an arrival: apply the same whole-payload test the wait loop uses.
+      if [[ -z "$alt" ]] && saw_user_text "$f" "$off" "$needle" \
+         && { [[ -z "$whole" ]] || saw_user_text "$f" "$off" "$whole"; }; then
         log "OK $label already landed even though submit reported failure (attempt $attempt); not re-injecting"
         return 0
       fi

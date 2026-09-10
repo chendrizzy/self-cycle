@@ -63,12 +63,18 @@ It runs detached (reparented to launchd), so it survives anything that happens t
 3. Sends your continuation prompt **on every one of those paths, including failure**, so the session
    is never left idle with no instruction.
 4. Confirms the prompt was actually consumed, in **two layers**:
-   - **keystroke level** — the box goes empty → holds text → empty again. It checks those
-     **transitions**, never the content, and judges emptiness on visible ASCII only: a real run read
-     a lone space back from an empty box, and treating that as content failed all 8 attempts.
+   - **keystroke level** — it measures what an **empty box looks like on this pane right now**
+     (backspace until the marker line stops changing), then requires two changes: away from that
+     baseline after typing, and away from the typed text after Enter. It never asks "is the box
+     empty", because on this TUI that is not observable: an empty box carries placeholder chrome,
+     and the chrome moves. One run read a lone space back; another read back
+     `Press up to edit queued messages`, the hint shown once messages are queued — and since our own
+     successful Enter is what queues a message, **success painted the box with what the old check
+     scored as failure**. That cost 2 duplicate `/compact`s and 4 duplicate prompts in one cycle.
      Because only the short pointer is ever typed, the box stays one or two lines tall and its `❯`
      marker is always on screen. A just-respawned pane replaying its transcript will accept the
-     paste but drop the Enter, and the empty-again check catches that in seconds without retyping.
+     paste but drop the Enter, and the changed-away-from-typed check catches that in seconds
+     without retyping.
    - **transcript level** — a new `user` record carrying a unique nonce, then an `assistant` turn **positioned after that nonce record**.
    Both layers are needed: the transcript alone cannot tell our Enter from a human's, so
    transcript-only verification once scored an operator's manual rescue as its own success.
@@ -85,8 +91,10 @@ If it still cannot deliver, it fires a `cmux notify` and flashes the pane. It ne
   (default budget 7 minutes, `SELFCYCLE_BOX_WAIT_SECS`). This matters far more after a restart than
   after a compaction, but the same code path serves both.
 - **It retypes only what provably did not land.** Once the keystroke layer has seen our text enter
-  the box and the box empty again, the text is gone from the box and will not be typed a second
-  time. This matters because an absent transcript record has two innocent causes — the session is
+  the box and the box change back off it, the text is gone from the box and will not be typed a
+  second time. And because the keystroke layer judges its *own* keystrokes and can be wrong about
+  them, a submit that reports failure is checked against the transcript and the compaction effect
+  before anything is retyped — two independent things must now be wrong to send a second copy. This matters because an absent transcript record has two innocent causes — the session is
   mid-turn, so Claude Code has **queued** the message and will not write it to the transcript until
   the turn ends; or a human deleted our injection, which is a refusal. Treating that silence as a
   failed injection is what once submitted seven `/compact` commands into one busy session. The

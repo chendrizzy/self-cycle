@@ -61,12 +61,18 @@ the whole reason a session cannot restart itself synchronously.
    It deliberately does **not** blanket-press Enter — a tool-permission prompt must never be
    auto-approved by a restart watchdog.
 4. Sends your continuation prompt, then confirms it landed, in **two layers**:
-   - **keystroke level** — the box goes empty → holds text → empty again. It checks those
-     **transitions**, never the content, and judges emptiness on visible ASCII only: a real run read
-     a lone space back from an empty box, and treating that as content failed all 8 attempts.
+   - **keystroke level** — it measures what an **empty box looks like on this pane right now**
+     (backspace until the marker line stops changing), then requires two changes: away from that
+     baseline after typing, and away from the typed text after Enter. It never asks "is the box
+     empty", because on this TUI that is not observable: an empty box carries placeholder chrome,
+     and the chrome moves. One run read a lone space back; another read back
+     `Press up to edit queued messages`, the hint shown once messages are queued — and since our own
+     successful Enter is what queues a message, **success painted the box with what the old check
+     scored as failure**. That cost 2 duplicate `/compact`s and 4 duplicate prompts in one cycle.
      Because only the short pointer is ever typed, the box stays one or two lines tall and its `❯`
      marker is always on screen. A just-respawned pane replaying its transcript will accept the
-     paste but drop the Enter, and the empty-again check catches that in seconds without retyping.
+     paste but drop the Enter, and the changed-away-from-typed check catches that in seconds
+     without retyping.
    - **transcript level** — a new `user` record carrying a unique nonce, then an `assistant` turn **positioned after that nonce record**.
    Both layers are needed: the transcript alone cannot tell our Enter from a human's, so
    transcript-only verification once scored an operator's manual rescue as its own success.

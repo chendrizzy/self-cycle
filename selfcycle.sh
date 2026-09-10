@@ -32,7 +32,8 @@ RESTART_TIMEOUT="${SELFCYCLE_RESTART_TIMEOUT:-240}"    # wait for a respawned se
 MOVED_TIMEOUT="${SELFCYCLE_MOVED_TIMEOUT:-180}"        # wait for the session to actually start working
 DEADLINE_SECS="${SELFCYCLE_DEADLINE_SECS:-1800}"       # absolute cap; watchdog always exits by this
 ARM_DELAY="${SELFCYCLE_ARM_DELAY:-8}"                  # let the caller finish its turn first
-BOX_LINES="${SELFCYCLE_BOX_LINES:-300}"                # read-screen depth; the box grows with its text
+BOX_LINES="${SELFCYCLE_BOX_LINES:-300}"
+CLEAR_BATCH="${SELFCYCLE_CLEAR_BATCH:-200}"   # backspaces per clearing round                # read-screen depth; the box grows with its text
 BOX_WAIT_SECS="${SELFCYCLE_BOX_WAIT_SECS:-420}"   # wait for a respawned pane to render its input box
 SEND_CHUNK="${SELFCYCLE_SEND_CHUNK:-350}"          # max chars per cmux send; see send_chunked()
 POLL="${SELFCYCLE_POLL:-3}"
@@ -286,23 +287,36 @@ surface_pid() {
 }
 
 # ---- input injection ---------------------------------------------------------------------------
-# Clear the input box. VERIFIED: ctrl+u / ctrl+w / escape do NOT clear Claude Code's input box —
-# text accumulates. Only backspace works. Stale text would turn "/compact" into "JUNK/compact",
-# so this runs before every submit. Backspace on an empty box is a harmless no-op.
+# Clear the input box, and report what an EMPTY box looks like on this pane RIGHT NOW.
+# VERIFIED: ctrl+u / ctrl+w / escape do NOT clear Claude Code's input box — text accumulates. Only
+# backspace works. Stale text would turn "/compact" into "JUNK/compact", so this runs before every
+# submit. Backspace on an empty box is a harmless no-op.
+#
+# It returns a BASELINE rather than a yes/no, because absolute emptiness is NOT observable. Claude
+# Code paints placeholder chrome into an empty box, and that chrome changes with state: one live run
+# read a lone space back, another read back "Press up to edit queued messages" — the hint shown once
+# messages are queued. Judging emptiness by content therefore reads SUCCESS as FAILURE: our Enter
+# queues a message, the queue paints the hint, and the hint looks like text we failed to submit.
+# That one misreading put 2 duplicate /compacts and 4 duplicate continuation prompts into a single
+# cycle, and reported "never consumed" for a compaction that had already succeeded.
+#
+# So never ask "is it empty". Backspace until the marker line STOPS CHANGING, and hand that stable
+# value back. Whatever an empty box paints is inside the baseline, so it cancels out of every
+# comparison made against it.
 clear_input() {
-  local surf="$1" round cur n i
-  # One pass is not enough: the screen lags the keystrokes, and a multi-line box only exposes its
-  # marker line at a time. Clear, re-read, repeat until the box is verifiably empty. Leftover text
-  # would otherwise prefix the next command and silently corrupt it.
+  local surf="$1" round prev cur i
+  prev="$(box_significant "$surf")" || {
+    log "WARN clear_input cannot see the input box; refusing to report it clear"; return 1; }
   for round in 1 2 3 4 5 6; do
-    box_visible "$surf" || { log "WARN clear_input cannot see the input box; refusing to report it clear"; return 1; }
-    cur="$(box_state "$surf")"
-    [[ -z "$cur" ]] && return 0
-    n=$(( ${#cur} + 40 )); (( n > 600 )) && n=600
-    for (( i = 0; i < n; i++ )); do "$CMUX_BIN" send-key --surface "$surf" backspace >/dev/null 2>&1; done
+    for (( i = 0; i < CLEAR_BATCH; i++ )); do "$CMUX_BIN" send-key --surface "$surf" backspace >/dev/null 2>&1; done
     sleep 1
+    cur="$(box_significant "$surf")" || {
+      log "WARN clear_input lost sight of the input box mid-clear"; return 1; }
+    if [[ "$cur" == "$prev" ]]; then printf '%s' "$cur"; return 0; fi
+    prev="$cur"
   done
-  box_empty "$surf"
+  log "WARN input box still changing after $(( 6 * CLEAR_BATCH )) backspaces; marker line held [$(box_state "$surf")]"
+  return 1
 }
 
 # Collapse a prompt to ONE line before sending it.
@@ -448,11 +462,13 @@ send_chunked() {
 # tell our Enter from a human pressing Enter to rescue us — which is exactly how a real refresh
 # reported success for a keypress the operator had to make by hand.
 #
-# So: after typing, confirm our text is actually in the box (proves the pane is taking input at
-# all); after Enter, confirm the box emptied (proves the submit registered). A dropped Enter is now
-# caught in seconds and retried without retyping.
+# So: after typing, confirm the marker line CHANGED away from the cleared baseline (proves the pane
+# is taking input at all); after Enter, confirm it changed away from what we typed (proves the
+# submit registered). Both tests are relative, because neither "has text" nor "is empty" can be read
+# off a box whose empty state carries placeholder chrome. A dropped Enter is caught in seconds and
+# retried without retyping.
 submit() {
-  local surf="$1" raw="$2" text
+  local surf="$1" raw="$2" text base typed cur
   text="$(flatten_prompt "$raw")"   # newlines would self-submit line by line
   local attempt
 
@@ -460,35 +476,42 @@ submit() {
   # rc 2 tells submit_until_seen this is terminal, not worth another attempt.
   wait_for_input_box "$surf" || return 2
 
-  # Typing on top of leftover text corrupts the payload, so refuse rather than guess.
-  if ! clear_input "$surf"; then
+  # Typing on top of leftover text corrupts the payload, so clear first — and keep the baseline it
+  # reports, since that is the only honest reference for "this box went back to empty".
+  base="$(clear_input "$surf")" || {
     log "WARN could not clear the box before typing; marker line held [$(box_state "$surf")]; screen was: $(screen_excerpt "$surf" 4)"
     return 1
-  fi
+  }
   send_chunked "$surf" "$text" || return 1
 
-  # Verify by TRANSITION. Matching a 24-char probe against the marker line cannot work for a long
-  # prompt: the box scrolls, so its marker line shows a MIDDLE portion and the opening characters
-  # are often not on screen at all. Emptiness survives scrolling; substring matching does not.
+  # Verify by TRANSITION against that baseline. Two independent things break absolute content tests
+  # here: a tall box SCROLLS, so its marker line shows a MIDDLE portion and the opening characters
+  # may be off screen entirely; and an empty box is not blank, it carries chrome. A baseline
+  # comparison is immune to both, because the chrome appears on both sides of the comparison.
   local settle=$(( ${#text} / 400 + 1 )); (( settle > 6 )) && settle=6
+  typed=""
   for attempt in 1 2 3 4 5 6; do
     sleep "$settle"
-    box_has_text "$surf" && break
+    cur="$(box_significant "$surf")" || cur=""
+    if [[ "$cur" != "$base" ]]; then typed="$cur"; break; fi
     (( attempt == 6 )) && {
-      log "WARN box still empty after typing ${#text} chars; screen was: $(screen_excerpt "$surf" 4)"
+      log "WARN box unchanged after typing ${#text} chars; marker line still [$(box_state "$surf")]; screen was: $(screen_excerpt "$surf" 4)"
       return 1
     }
   done
 
-  # Press Enter until the box empties. Re-pressing is safe: if the first Enter did land, the box is
-  # already empty and we stop without sending a stray key.
+  # Press Enter until the box stops showing what we typed. Re-pressing is safe: once the first Enter
+  # lands the box no longer matches and we stop without sending a stray key. The test is "changed
+  # away from the typed state", NOT "is empty" — a submit that queues a message repaints the box
+  # with a queued-messages hint, and demanding emptiness scored that as five dropped Enters.
   for attempt in 1 2 3 4 5; do
     cmuxr send-key --surface "$surf" enter >/dev/null 2>&1 || return 1
     sleep 2
-    box_empty "$surf" && return 0
+    cur="$(box_significant "$surf")" || cur=""
+    [[ "$cur" != "$typed" ]] && return 0
     log "WARN Enter did not clear the box (attempt $attempt/5); text still in it, re-pressing"
   done
-  log "WARN box still holds text after 5 Enter presses; marker line held [$(box_state "$surf")]; screen was: $(screen_excerpt "$surf" 4)"
+  log "WARN box still holds the typed text after 5 Enter presses; marker line held [$(box_state "$surf")]; screen was: $(screen_excerpt "$surf" 4)"
   return 1
 }
 
@@ -529,6 +552,18 @@ submit_until_seen() {
       return 1
     fi
     if (( rc != 0 )); then
+      # submit() judges its OWN keystrokes, and it can be wrong about them. Before retyping — which
+      # delivers a SECOND copy — ask the honest oracles whether the payload already landed. A cycle
+      # once read the queued-messages placeholder as unsent text and duplicated both the /compact
+      # and the continuation prompt this way, while insisting nothing had been delivered.
+      if [[ -n "$alt" ]] && "$alt" "$f" "$off"; then
+        log "OK $label took effect even though submit reported failure (attempt $attempt); not re-injecting"
+        return 0
+      fi
+      if saw_user_text "$f" "$off" "$needle"; then
+        log "OK $label already landed even though submit reported failure (attempt $attempt); not re-injecting"
+        return 0
+      fi
       log "WARN $label injection did not register on attempt $attempt/$SEND_ATTEMPTS; retrying shortly"
       sleep "$POLL"
       continue

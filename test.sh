@@ -483,6 +483,77 @@ checkn "an invisible box has no text"              box_has_text "$SURF"
 checkn "and is not visible"                        box_visible "$SURF"
 eval "$REAL_CMUXR7"
 
+echo "== a placeholder in an EMPTY box must not read as unsent text (live regression) =="
+# LIVE REGRESSION, the nastiest one yet. Claude Code paints "Press up to edit queued messages" into
+# an EMPTY box once messages are queued - and our own successful Enter is what queues one. So
+# success painted the box with something the engine read as failure: clear_input refused, five
+# Enters were re-pressed at an already-empty box, submit returned failure, and submit_until_seen
+# retyped. One cycle delivered 2 /compacts and 4 continuation prompts, then reported "never
+# consumed" for a compaction that had ALREADY succeeded. Absolute emptiness is not observable on
+# this TUI; only transitions are.
+REAL_CMUXR8="$(declare -f cmuxr)"
+HINT='❯ Press up to edit queued messages'
+BOXNOW="$HINT"; SENDS=0
+cmuxr() {
+  case "$1" in
+    read-screen) printf '%s\n' 'chrome above the box' "$BOXNOW" ;;
+    send)        SENDS=$((SENDS+1)); BOXNOW='❯ /compact' ;;
+    send-key)    BOXNOW="$HINT" ;;   # Enter submits, so the box returns to empty-with-hint
+  esac
+  return 0
+}
+CMUX_BIN="$FIX/fakecmux3.sh"; printf '%s\n' '#!/bin/sh' 'exit 0' > "$CMUX_BIN"; chmod +x "$CMUX_BIN"
+BOX_LINES=300; LOG="$FIX/hint.log"; : > "$LOG"
+SEND_CHUNK=350   # an earlier block left this at 4, which would split the payload into 2 chunks
+
+BASE="$(clear_input "$SURF")"; RC=$?
+check  "clear_input does not refuse a hint-painted box" test "$RC" -eq 0
+check  "it hands back the hint as the baseline"         test -n "$BASE"
+check  "and logged no refusal"                          test ! -s "$LOG"
+
+BOXNOW="$HINT"; SENDS=0; : > "$LOG"
+check  "submit succeeds straight through the hint"      submit "$SURF" "/compact"
+check  "and typed the payload exactly once"             test "$SENDS" -eq 1
+checkn "with no dropped-Enter warning"                  grep -q 'Enter did not clear the box' "$LOG"
+
+# The fix must not over-accept: an Enter that truly never registers still has to fail.
+BOXNOW="$HINT"; SENDS=0; : > "$LOG"
+cmuxr() {
+  case "$1" in
+    read-screen) printf '%s\n' 'chrome above the box' "$BOXNOW" ;;
+    send)        SENDS=$((SENDS+1)); BOXNOW='❯ /compact' ;;
+    send-key)    : ;;                # Enter goes nowhere at all
+  esac
+  return 0
+}
+checkn "a truly dropped Enter still fails"              submit "$SURF" "/compact"
+check  "and reports the text is still in the box"       grep -q 'still holds the typed text' "$LOG"
+eval "$REAL_CMUXR8"
+
+echo "== a failed-looking submit must never deliver a second copy =="
+# submit() judges its OWN keystrokes and can be wrong about them. The transcript and the compaction
+# effect do not depend on our keystrokes, so they get consulted BEFORE a retype duplicates anything.
+REAL_SUBMIT="$(declare -f submit)"
+REAL_SAW="$(declare -f saw_user_text)"
+REAL_DLG="$(declare -f handle_dialogs)"
+SAVE_ATTEMPTS="$SEND_ATTEMPTS"; SAVE_POLL="$POLL"
+CALLS=0
+submit()         { CALLS=$((CALLS+1)); return 1; }
+handle_dialogs() { :; }
+saw_user_text()  { return 0; }    # the honest oracle says it DID land
+LOG="$FIX/dup.log"; : > "$LOG"
+check  "submit_until_seen believes the oracle over submit" submit_until_seen "$SURF" /dev/null 0 "x" "x" "probe"
+check  "and typed only once"                               test "$CALLS" -eq 1
+check  "and said why in the log"                           grep -q 'already landed' "$LOG"
+
+CALLS=0; : > "$LOG"
+saw_user_text() { return 1; }     # nothing landed: retrying really is correct here
+SEND_ATTEMPTS=2; POLL=1
+checkn "but a genuinely failed submit still retries"       submit_until_seen "$SURF" /dev/null 0 "x" "x" "probe"
+check  "across the whole attempt budget"                   test "$CALLS" -eq 2
+SEND_ATTEMPTS="$SAVE_ATTEMPTS"; POLL="$SAVE_POLL"
+eval "$REAL_SUBMIT"; eval "$REAL_SAW"; eval "$REAL_DLG"
+
 echo
 echo "RESULT pass=$PASS fail=$FAIL"
 [[ $FAIL -eq 0 ]]

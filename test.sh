@@ -116,6 +116,7 @@ echo "== input-box readiness: 'not ready yet' is not 'not accepting input' =="
 # Stubbed screens, so this stays read-only: nothing is typed and no pane is touched.
 FAKE_SCREEN=""
 SENT=0
+REAL_CMUXR="$(declare -f cmuxr)"   # keep the real wrapper; a later block tests it
 cmuxr() {
   case "${2:-}" in
     read-screen|--surface) : ;;
@@ -162,6 +163,24 @@ case "$EX" in (*"line A"*) ok "screen_excerpt keeps what was on screen";; (*) ba
 FAKE_SCREEN="$(awk 'BEGIN{while(i++<900)printf "x"}')"
 BIG="$(screen_excerpt "$SURF")"
 check  "screen_excerpt is truncated, not unbounded"      test "${#BIG}" -le 320
+
+echo "== cmux failures name themselves (the mystery-run blind spot) =="
+# The four-minute unexplainable run died at `cmuxr send ... >/dev/null 2>&1 || return 1`, which
+# discarded the subcommand, the exit code AND cmux's error text. Every caller discards that output,
+# so the wrapper itself has to log, or the two failures that need opposite fixes ("socket is dead"
+# vs "the pane ignored Enter") produce the same log entry.
+eval "$REAL_CMUXR"                       # restore the real wrapper over the readiness-block stub
+CMUX_BIN="$FIX/fakecmux.sh"
+printf '%s\n' '#!/bin/sh' 'echo "Error: not_found: Workspace not found" >&2' 'exit 3' > "$CMUX_BIN"
+chmod +x "$CMUX_BIN"
+LOG="$FIX/cmuxr.log"; : > "$LOG"
+SELFCYCLE_POLL=0
+echo "  (this takes ~6s: the wrapper's real 1+2+3s backoff)"
+checkn "cmuxr reports failure after 4 tries" cmuxr send-key --surface X enter
+check  "the log names the subcommand"        grep -q 'cmux send-key failed' "$LOG"
+check  "the log carries the exit code"       grep -q 'rc=3' "$LOG"
+check  "the log carries the error text cmux printed" grep -q 'Workspace not found' "$LOG"
+check  "the warning is one line"             test "$(grep -c 'failed after 4 tries' "$LOG")" -eq 1
 
 echo
 echo "RESULT pass=$PASS fail=$FAIL"

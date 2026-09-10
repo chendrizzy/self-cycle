@@ -73,6 +73,15 @@ cmuxr() {
     if [[ $rc -eq 0 ]]; then printf '%s' "$out"; return 0; fi
     [[ $a -lt 4 ]] && sleep $(( a ))
   done
+  # Four consecutive failures is not a transient blip, so say so ONCE, here, for every caller.
+  # This is how the four-minute mystery run stayed unexplainable: its last two attempts died at
+  # `cmuxr send ... >/dev/null 2>&1 || return 1`, which threw the subcommand, the exit code and
+  # cmux's own error text (e.g. a broken socket) into /dev/null. The operator saw only the generic
+  # "injection did not register" - identical to "the pane holds our text but drops Enter", which
+  # needs the OPPOSITE response. Logging inside the wrapper fixes every call site at once.
+  # Safe for callers that capture stdout: log() writes only to $LOG and stderr, never stdout.
+  # No flood risk: clear_input's backspace loop calls $CMUX_BIN directly, bypassing this wrapper.
+  log "WARN cmux $1 failed after 4 tries (rc=$rc): $(printf '%s' "$out" | tr '\n\r' '  ' | cut -c1-200)"
   printf '%s' "$out"; return 1
 }
 

@@ -77,6 +77,13 @@ If it still cannot deliver, it fires a `cmux notify` and flashes the pane. It ne
 - A single Enter submits a slash command even with the autocomplete popup open.
 - `ctrl+u`, `ctrl+w`, and `escape` do **not** clear Claude Code's input box; text accumulates. Only
   `backspace` clears it, which is why the engine backspaces before every submit.
+- **`cmux send` delivers an embedded newline as ENTER**, so a multi-line prompt sent to a Claude
+  Code pane **self-submits line by line**. Verified with no Enter pressed at all: a 12-line paste
+  arrived as three separate messages while the rest sat in the box. The engine therefore flattens
+  every prompt to a single line before sending. Write your continuation prompt however you like —
+  it gets flattened for you — but never assume newlines survive. A *shell* pane behaves the
+  opposite way (newlines are literal text there), so testing injection against a shell proves
+  nothing about a Claude pane.
 - The `claude_code` status pill is **not** a liveness signal: it has two writers with different
   vocabularies and is often missing for a perfectly healthy session. Use the process table.
 

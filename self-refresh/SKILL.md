@@ -96,6 +96,13 @@ Terminal outcome lands in `~/.claude/skills/self-cycle/state/selfcycle.log`.
 - `cmux surface resume show --surface <id>` prints the tracked resume command, or nothing.
 - `cmux respawn-pane --surface <id> --command <cmd>` relaunches a pane's process.
 - Only `backspace` clears Claude Code's input box (`ctrl+u`/`ctrl+w`/`escape` do not).
+- **`cmux send` delivers an embedded newline as ENTER**, so a multi-line prompt sent to a Claude
+  Code pane **self-submits line by line**. Verified with no Enter pressed at all: a 12-line paste
+  arrived as three separate messages while the rest sat in the box. The engine therefore flattens
+  every prompt to a single line before sending. Write your continuation prompt however you like —
+  it gets flattened for you — but never assume newlines survive. A *shell* pane behaves the
+  opposite way (newlines are literal text there), so testing injection against a shell proves
+  nothing about a Claude pane.
 - `--resume <id>` keeps the **same** session id and appends to the **same** transcript file, so the
   verification cursor stays valid across the restart.
 - The `claude_code` status pill is not a liveness signal — use the process table.

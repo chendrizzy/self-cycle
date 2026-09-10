@@ -430,49 +430,23 @@ FLASH_ARGS=""; notify_fail "$SURF" "test message"
 case "$FLASH_ARGS" in (*--workspace*) bad "with no workspace known, none is passed" ;; (*) ok "with no workspace known, none is passed" ;; esac
 eval "$REAL_CMUXR4"
 
-echo "== a prompt taller than the PANE cannot be verified, so it must be refused =="
-# Reading 300 lines deep fixes a box taller than the read window. It does nothing for a box taller
-# than the PANE: the marker is then never drawn, and no depth recovers it. MEASURED on three live
-# panes: 150x71 (mine), 137x71 (skynthesis), 93x31 (rig). A fixed chars-per-line constant cannot
-# serve all three - 180 would allow ~3400 chars on the 93x31 pane, which fits about 1300.
-REAL_CMUXR5="$(declare -f cmuxr)"
-PANE_ROWS=71; PANE_COLS=150
-cmuxr() {
-  case "$1" in
-    read-screen)
-      # divider FIRST: a trailing empty line (c=0) would be stripped by command substitution and
-      # silently change the row count, making the fallback case untestable.
-      awk -v r="$PANE_ROWS" -v c="$PANE_COLS" 'BEGIN{
-        d=""; for(i=0;i<c;i++) d=d"─"
-        print d
-        for(i=1;i<r;i++) print "line " i }' ;;
-  esac
-  return 0
-}
-CHARS_PER_BOX_LINE=80; BOX_CHROME_LINES=12
-B_MINE="$(prompt_budget "$SURF")"
-check  "a 150x71 pane yields a budget"              test -n "$B_MINE"
-check  "it admits the 4403-char prompt"             test "$B_MINE" -ge 4403
-check  "and stays under perfect-packing (wrap slack)" test "$B_MINE" -lt $(( (71-12)*150 ))
-PANE_COLS=137
-B_SKY="$(prompt_budget "$SURF")"
-check  "a narrower 137-col pane yields less"        test "$B_SKY" -lt "$B_MINE"
-check  "but still admits 4403 (it really displayed)" test "$B_SKY" -ge 4403
-PANE_ROWS=31; PANE_COLS=93
-B_RIG="$(prompt_budget "$SURF")"
-check  "the 93x31 rig yields far less"              test "$B_RIG" -lt 2000
-checkn "and REFUSES 4403 chars"                     test "$B_RIG" -ge 4403
-checkn "which a fixed 180 constant would have allowed" test "$B_RIG" -ge $(( (31-12)*180 ))
-check  "the rig budget is still usable for a real prompt" test "$B_RIG" -gt 800
-# Width must come from glyph counts, not byte lengths: ─ is 3 bytes and the watchdog has no locale.
-check  "a 150-col divider is not read as 450"       test "$B_MINE" -lt $(( (71-12)*450*3/4 ))
-# Unmeasurable panes must never block a healthy run.
-PANE_ROWS=3
-checkn "a pane too small to measure yields nothing" prompt_budget "$SURF"
-PANE_ROWS=71; PANE_COLS=0
-B_NOCOLS="$(prompt_budget "$SURF")"
-check  "no divider found -> conservative fallback"  test "$B_NOCOLS" -eq $(( (71-12)*80*3/4 ))
-eval "$REAL_CMUXR5"
+echo "== what gets typed must not grow with the prompt (geometry-independence) =="
+# The old approach predicted how much text fits from a screen measurement and refused more. That
+# cannot hold: capacity depends on window width AND height, terminal font and size, and how word
+# wrap packs each line - and any of those can change between arming and injection. So the prompt is
+# written to a file and only a short fixed pointer is ever typed.
+PF="$FIX/prompts/SELFCYCLE-COMPACT-1-2.txt"
+P_SHORT="$(build_pointer 'SELFCYCLE-COMPACT-1-2' "$PF")"
+P_SAME="$(build_pointer 'SELFCYCLE-COMPACT-1-2' "$PF")"
+check  "the pointer is identical for any prompt"   test "$P_SHORT" = "$P_SAME"
+check  "it carries the nonce for the oracle"       grep -qF 'SELFCYCLE-COMPACT-1-2' <<<"$P_SHORT"
+check  "it names the file to read"                 grep -qF "$PF" <<<"$P_SHORT"
+check  "it says to continue the work (works even if the read fails)" grep -qi 'continue the outstanding work' <<<"$P_SHORT"
+# Must fit a small pane: 40 columns x 20 rows is smaller than any real terminal, and the box may use
+# only part of it. Under 400 chars keeps that to ~10 lines.
+check  "the pointer stays under 400 chars"         test "${#P_SHORT}" -lt 400
+check  "and is pure ASCII (no locale surprises)"   test -z "$(printf '%s' "$P_SHORT" | LC_ALL=C tr -d '\11\40-\176')"
+check  "no length threshold survives in the engine" test -z "$(grep -c 'prompt_budget' selfcycle.sh 2>/dev/null | grep -v '^0$')"
 
 echo "== a diagnostic must never corrupt the log it writes to =="
 # `cut -c` counts BYTES with no locale (env -i), so it split a ─ in half and the whole log became
@@ -483,6 +457,31 @@ EXC="$(screen_excerpt "$SURF" 4)"
 check  "the excerpt is pure ASCII"           test -z "$(printf '%s' "$EXC" | LC_ALL=C tr -d '\11\40-\176')"
 case "$EXC" in (*box*) ok "it still carries the readable text" ;; (*) bad "it still carries the readable text" ;; esac
 eval "$REAL_CMUXR6"
+
+echo "== an empty box must read as empty even when it is not an empty string =="
+# LIVE REGRESSION: a real run read a lone space back from an empty box. box_empty was false,
+# clear_input refused to proceed, and all 8 injection attempts failed with nothing delivered -
+# a stricter check turned a harmless rendering artifact into total failure.
+REAL_CMUXR7="$(declare -f cmuxr)"
+BOXLINE=""
+cmuxr() { case "$1" in read-screen) printf '%s\n' 'some output' "$BOXLINE" ;; esac; return 0; }
+BOX_LINES=300
+BOXLINE='❯ '
+check  "a marker plus one space is EMPTY"          box_empty "$SURF"
+checkn "and does not count as text"                box_has_text "$SURF"
+BOXLINE='❯    '
+check  "several trailing spaces are EMPTY"         box_empty "$SURF"
+BOXLINE="$(printf '❯ \302\240')"
+check  "a non-breaking space is EMPTY"             box_empty "$SURF"
+BOXLINE='❯ /compact'
+checkn "real text is NOT empty"                    box_empty "$SURF"
+check  "real text counts as text"                  box_has_text "$SURF"
+check  "and is still reported for the log"         grep -qF '/compact' <<<"$(box_state "$SURF")"
+BOXLINE='no marker here'
+checkn "an invisible box is not empty"             box_empty "$SURF"
+checkn "an invisible box has no text"              box_has_text "$SURF"
+checkn "and is not visible"                        box_visible "$SURF"
+eval "$REAL_CMUXR7"
 
 echo
 echo "RESULT pass=$PASS fail=$FAIL"

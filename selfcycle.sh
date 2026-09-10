@@ -33,13 +33,6 @@ MOVED_TIMEOUT="${SELFCYCLE_MOVED_TIMEOUT:-180}"        # wait for the session to
 DEADLINE_SECS="${SELFCYCLE_DEADLINE_SECS:-1800}"       # absolute cap; watchdog always exits by this
 ARM_DELAY="${SELFCYCLE_ARM_DELAY:-8}"                  # let the caller finish its turn first
 BOX_LINES="${SELFCYCLE_BOX_LINES:-300}"                # read-screen depth; the box grows with its text
-# Verification needs the ❯ marker on screen. Reading deeper fixes a box taller than the read window,
-# but NOT a box taller than the PANE: past that the marker is not rendered at all and no depth
-# recovers it. Panes vary wildly - two live panes measured 70 and 30 lines. Calibrated from the one
-# real failure: 4403 chars occupied ~24 content lines, i.e. ~180 chars per rendered line. That fits
-# a 70-line pane and cannot fit a 30-line one.
-CHARS_PER_BOX_LINE="${SELFCYCLE_CHARS_PER_BOX_LINE:-80}"   # fallback only; real width is measured
-BOX_CHROME_LINES="${SELFCYCLE_BOX_CHROME_LINES:-12}"   # footer, borders and status rows below the box
 BOX_WAIT_SECS="${SELFCYCLE_BOX_WAIT_SECS:-420}"   # wait for a respawned pane to render its input box
 SEND_CHUNK="${SELFCYCLE_SEND_CHUNK:-350}"          # max chars per cmux send; see send_chunked()
 POLL="${SELFCYCLE_POLL:-3}"
@@ -78,6 +71,7 @@ CMUX_BIN="${SELFCYCLE_CMUX_BIN:-cmux}"
 # respawn resolves --surface within the DEFAULT workspace, so a surface belonging to another
 # workspace is rejected as "Surface not found" even though it plainly exists. Always pass this.
 WS_ARG=""
+PROMPT_FILE=""
 
 # Every cmux call is retried: the socket can transiently refuse writes (observed:
 # "Failed to write to socket (Broken pipe, errno 32)") while the app is busy respawning a pane.
@@ -336,18 +330,35 @@ flatten_prompt() {
 # then returned BEFORE pressing Enter, which is exactly how prompts ended up hanging unsent. The same
 # blindness made wait_for_input_box declare "no input box after 420s" for a box that existed all
 # along. read-screen returns min(requested, available), so asking for more lines costs nothing.
-box_state() {                             # prints the marker line's text; rc 0 = visible, 1 = not
+box_raw() {                               # prints the marker line verbatim; rc 1 if not visible
   local raw
   raw="$( ( set +o pipefail
     cmuxr read-screen --surface "$1" --lines "$BOX_LINES" 2>/dev/null | grep -E '^❯' | tail -1 ) )"
   [[ -z "$raw" ]] && return 1
-  printf '%s' "$raw" | sed 's/^❯[[:space:]]*//; s/[[:space:]]*$//'
+  printf '%s' "$raw"
   return 0
 }
-input_line()   { box_state "$1"; }        # text only; callers that ignore rc want this
-box_visible()  { box_state "$1" >/dev/null 2>&1; }
-box_empty()    { local c rc; c="$(box_state "$1")"; rc=$?; (( rc == 0 )) && [[ -z "$c" ]]; }
-box_has_text() { local c rc; c="$(box_state "$1")"; rc=$?; (( rc == 0 )) && [[ -n "$c" ]]; }
+# An "empty" box is NOT reliably an empty string. A live run read a lone space back from an empty
+# box, which made box_empty false, made clear_input refuse to proceed, and failed all 8 injection
+# attempts with nothing delivered - a stricter check turned a harmless rendering artifact into total
+# failure. So emptiness is judged on VISIBLE ASCII only: spaces, cursor cells and non-ASCII padding
+# do not count as content. Our own injected text always contains the ASCII nonce, so it is always
+# significant. A payload of nothing but non-ASCII would read as empty here; the post-Enter check
+# still catches that, and no prompt this engine sends looks like that.
+box_significant() {
+  local raw
+  raw="$(box_raw "$1")" || return 1
+  printf '%s' "$raw" | LC_ALL=C tr -cd '\41-\176' | sed 's/^❯*//'
+}
+box_state() {                             # printable content, for logs
+  local raw
+  raw="$(box_raw "$1")" || return 1
+  printf '%s' "$raw" | LC_ALL=C tr -cd '\11\40-\176' | sed 's/^❯*[[:space:]]*//; s/[[:space:]]*$//'
+}
+input_line()   { box_state "$1"; }
+box_visible()  { box_raw "$1" >/dev/null 2>&1; }
+box_empty()    { local c; c="$(box_significant "$1")" || return 1; [[ -z "$c" ]]; }
+box_has_text() { local c; c="$(box_significant "$1")" || return 1; [[ -n "$c" ]]; }
 
 # What the pane actually shows, as ONE short log-safe line.
 #
@@ -500,27 +511,6 @@ compact_effect_seen() {
   return 1
 }
 
-# Largest prompt whose delivery this pane can actually prove. Empty + rc 1 when the pane cannot be
-# measured, because an unavailable measurement must never block a healthy run.
-prompt_budget() {
-  local surf="$1" screen rows cols
-  screen="$(cmuxr read-screen --surface "$surf" --lines "$BOX_LINES" 2>/dev/null)"
-  [[ -z "$screen" ]] && return 1
-  rows="$(printf '%s\n' "$screen" | wc -l | tr -d ' ')"
-  # Count ─ glyphs on the widest line rather than taking a byte length: ─ is 3 bytes in UTF-8 and
-  # the detached watchdog runs under `env -i` with no locale, so ${#var} and awk length() would
-  # report 450 for a 150-column pane. gsub counts occurrences of the byte sequence, which equals
-  # the character count in any locale.
-  cols="$(printf '%s\n' "$screen" | awk '{n=gsub(/─/,""); if(n>m)m=n} END{print m+0}')"
-  (( rows < BOX_CHROME_LINES + 4 )) && return 1
-  (( cols < 40 )) && cols="$CHARS_PER_BOX_LINE"
-  # 3/4 for wrap slack: MEASURED, 765 chars took 6 rendered lines on a 150-column pane where perfect
-  # packing predicts 5.1 - word wrapping and the box indent cost ~18%. Three real panes measured
-  # 150x71, 137x71 and 93x31, so a fixed chars-per-line constant is not defensible: 180 would have
-  # allowed a 3000-char prompt on the 93x31 pane, which can display about 1300.
-  printf '%s' "$(( (rows - BOX_CHROME_LINES) * cols * 3 / 4 ))"
-  return 0
-}
 
 submit_until_seen() {
   local surf="$1" f="$2" off="$3" text="$4" needle="$5" label="$6" whole="${7:-}" alt="${8:-}"
@@ -717,6 +707,30 @@ do_refresh() {
 }
 
 # Send the continuation prompt, prove it landed, and prove the session actually moved.
+# WHY WE NEVER TYPE THE PROMPT ITSELF.
+#
+# Verification needs the ❯ marker on screen, and the input box grows with what is in it. Once the box
+# is taller than the pane the marker is not drawn at all, and no read depth recovers it. The obvious
+# response - predict how much text fits and refuse more - does not survive contact with reality: how
+# many characters fit depends on the window's width AND height, the terminal font and its size, how
+# word-wrap packs each line, and whether any of those changed between arming and injection. A
+# threshold computed from a screen measurement is a guess wearing a measurement's clothes, and it is
+# wrong in the dangerous direction whenever the pane gets smaller or the font gets bigger.
+#
+# So do not send a payload whose size can matter. The prompt is written to a FILE at arm time, and
+# what gets typed is a short fixed-shape pointer to it - about 200 characters, which fits a one- or
+# two-line box on any pane anyone would actually use. The box therefore never grows, the marker is
+# always visible, and geometry stops being part of the contract. It also retires, for free, the paste
+# collapse over ~1.6 KB, the head+tail truncation that collapse caused, and the need to verify a long
+# payload arrived whole.
+#
+# The pointer stays useful even if the file read fails: it says to continue the outstanding work, so
+# the session is never left idle with no instruction.
+build_pointer() {
+  local nonce="$1" pf="$2"
+  printf '%s' "self-cycle continuation (automated, not a new task): read $pf and follow it exactly. Continue the outstanding work; do not ask the user what to do next. [self-cycle:$nonce]"
+}
+
 finish() {
   local surf="$1" f="$2" off="$3" prompt="$4" nonce="$5" outcome="$6"
   # After a refresh the session id is unchanged (verified: --resume reuses the same id and appends to
@@ -728,9 +742,15 @@ finish() {
     notify_fail "$surf" "self-cycle: continuation sent but could not be verified (no transcript)."
     return 1
   fi
-  local full="$prompt
-
-[self-cycle:$nonce]"
+  # Re-create the prompt file if it went missing (or the envelope predates it), so the pointer we
+  # type always names a file that exists.
+  local pf="$PROMPT_FILE"
+  if [[ -z "$pf" ]]; then pf="$STATE/prompts/$nonce.txt"; fi
+  if [[ ! -f "$pf" ]]; then
+    mkdir -p "$(dirname "$pf")" 2>/dev/null
+    printf '%s\n' "$prompt" > "$pf" 2>/dev/null || log "WARN could not write prompt file $pf"
+  fi
+  local full; full="$(build_pointer "$nonce" "$pf")"
   # Pass the flattened payload as the completeness proof: submit() flattens before sending, so this
   # is the exact byte sequence that must appear in the transcript.
   local flat; flat="$(flatten_prompt "$full")"
@@ -811,15 +831,6 @@ cmd_arm() {
     fi
   fi
 
-  # A prompt too tall for the pane cannot be verified, so refuse it instead of injecting something
-  # whose delivery we could never prove. Unlike every other ABORT, this one IS worth one retry:
-  # shorten the prompt and run the command again.
-  local budget
-  if budget="$(prompt_budget "$surf")" && (( ${#prompt} > budget )); then
-    echo "SELFCYCLE_ABORT continuation prompt is ${#prompt} chars, but this pane can only render about $budget before the input box grows taller than the screen and its ❯ marker stops being drawn — at which point delivery cannot be verified. SHORTEN the prompt to under $budget chars and run the command again (this is the one ABORT worth retrying, once)." >&2
-    return 1
-  fi
-
   local resume=""
   if [[ "$mode" == "refresh" ]]; then
     resume="$("$CMUX_BIN" surface resume show --surface "$surf" 2>/dev/null)"
@@ -846,13 +857,21 @@ cmd_arm() {
   trap 'rmdir "$lock" 2>/dev/null' EXIT
 
   local nonce="SELFCYCLE-$(printf %s "$mode" | tr "[:lower:]" "[:upper:]")-$(now)-$RANDOM"
+  # The prompt goes to a FILE and only a short pointer is ever typed. See build_pointer for why.
+  local pdir="$STATE/prompts"; mkdir -p "$pdir"
+  local pfile="$pdir/$nonce.txt"
+  if ! printf '%s\n' "$prompt" > "$pfile" 2>/dev/null; then
+    echo "SELFCYCLE_ABORT cannot write the prompt file $pfile — refusing to arm a cycle whose continuation could not be saved" >&2
+    return 1
+  fi
   local off; off="$(tx_size "$f")"
   local env="$STATE/$surf.json"
   local armed_pid; armed_pid="$(resolve_armed_pid "$surf" "$sid")" || armed_pid=""
   jq -n --arg m "$mode" --arg s "$surf" --arg sid "$sid" --arg f "$f" --argjson off "$off" \
         --arg n "$nonce" --arg p "$prompt" --arg r "$resume" --argjson t "$(now)" \
         --arg bin "$CMUX_BIN" --arg pid "$armed_pid" --arg ws "${CMUX_WORKSPACE_ID:-}" \
-    '{mode:$m, surface:$s, session_id:$sid, transcript:$f, offset:$off, nonce:$n, prompt:$p, resume:$r, armed_at:$t, cmux_bin:$bin, armed_pid:$pid, workspace:$ws}' \
+        --arg pf "$pfile" \
+    '{mode:$m, surface:$s, session_id:$sid, transcript:$f, offset:$off, nonce:$n, prompt:$p, prompt_file:$pf, resume:$r, armed_at:$t, cmux_bin:$bin, armed_pid:$pid, workspace:$ws}' \
     > "$env"
 
   # Detach so the watchdog outlives this session. VERIFIED: a double-forked nohup child reparented to
@@ -880,6 +899,7 @@ cmd_watch() {
   LOG_TAG="${surf:0:8}"
   local armed_pid; armed_pid="$(jq -r '.armed_pid // ""' "$env")"
   local ws; ws="$(jq -r '.workspace // ""' "$env")"
+  PROMPT_FILE="$(jq -r '.prompt_file // ""' "$env")"
   [[ -n "$ws" ]] && WS_ARG="--workspace $ws"
   # Prefer the binary proven working at arm time; re-resolve if it has since gone stale.
   local baked; baked="$(jq -r '.cmux_bin // ""' "$env")"

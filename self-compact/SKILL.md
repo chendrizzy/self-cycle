@@ -38,11 +38,9 @@ work: anything you do after this races the compaction.
   a cycle already armed for this surface, or the surface is a native (non-terminal) agent surface
   where keystroke injection is impossible.
 
-One of those reasons IS worth one retry: **a prompt too tall for the pane.** Verification needs the
-`❯` marker on screen, and once the box grows taller than the pane the marker stops being drawn
-entirely — no read depth recovers it. Panes vary a lot (two live panes measured 70 and 30 lines), so
-the budget is computed per pane; the abort tells you the number. Shorten the prompt and run it again.
-Short prompts are better anyway: name the task, the next concrete step, and what must not be redone.
+Nothing is refused for being too long. **The prompt is never typed.** It is written to a file at
+arm time, and what gets injected is a short fixed pointer (~290 chars) telling the session to read
+that file. So write a prompt of any length and any shape — it reaches the session intact.
 
 One of those reasons is deliberate: **a session that compacted in the last 5 minutes is refused.**
 Compacting again cannot improve on the compaction it already has, and each arming costs another
@@ -66,14 +64,11 @@ It runs detached (reparented to launchd), so it survives anything that happens t
    is never left idle with no instruction.
 4. Confirms the prompt was actually consumed, in **two layers**:
    - **keystroke level** — the box goes empty → holds text → empty again. It checks those
-     **transitions**, never the content: the box grows with what is in it, and once it is taller
-     than the screen it scrolls, so the opening characters of a long prompt are often nowhere on
-     screen. Matching a probe against the marker line reported "typed text never appeared" for a
-     4403-char prompt sitting right there, and returned before pressing Enter — which is how
-     prompts ended up hanging unsent. It also reads 300 lines deep (`SELFCYCLE_BOX_LINES`), because
-     a 4403-char prompt put the `❯` marker 32 lines from the bottom, outside the old 30-line window.
-     A just-respawned pane replaying its transcript will accept the paste but drop the Enter, and
-     the empty-again check catches that in seconds and re-presses without retyping.
+     **transitions**, never the content, and judges emptiness on visible ASCII only: a real run read
+     a lone space back from an empty box, and treating that as content failed all 8 attempts.
+     Because only the short pointer is ever typed, the box stays one or two lines tall and its `❯`
+     marker is always on screen. A just-respawned pane replaying its transcript will accept the
+     paste but drop the Enter, and the empty-again check catches that in seconds without retyping.
    - **transcript level** — a new `user` record carrying a unique nonce, then an `assistant` turn **positioned after that nonce record**.
    Both layers are needed: the transcript alone cannot tell our Enter from a human's, so
    transcript-only verification once scored an operator's manual rescue as its own success.

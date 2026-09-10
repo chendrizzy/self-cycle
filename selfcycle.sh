@@ -726,7 +726,19 @@ cmd_arm() {
   local sid; sid="$(resolve_session "$surf")"
   [[ -z "$sid" ]] && { echo "SELFCYCLE_ABORT cannot resolve session id for surface $surf" >&2; return 1; }
   local f; f="$(resolve_transcript "$sid")"
-  [[ -z "$f" || ! -f "$f" ]] && { echo "SELFCYCLE_ABORT cannot locate transcript for session $sid" >&2; return 1; }
+  if [[ -z "$f" || ! -f "$f" ]]; then
+    # Say what was SEEN, not just the verdict. This abort fired four times on a live session whose
+    # transcript resolves in 9ms, and the message left no way to tell the causes apart afterwards:
+    # ~/.claude is a symlink onto an external volume, so an unmounted or stalled disk, a session too
+    # new to have a file yet, and a registry naming a session that never existed all printed the
+    # same line. The counts below discriminate all three at a glance.
+    local n_dirs n_files
+    n_dirs="$(find "$PROJECTS" -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' ')"
+    n_files="$(find "$PROJECTS" -maxdepth 2 -name '*.jsonl' -type f 2>/dev/null | wc -l | tr -d ' ')"
+    echo "SELFCYCLE_ABORT cannot locate transcript for session $sid (searched $PROJECTS: root_exists=$([[ -d "$PROJECTS" ]] && echo yes || echo NO) project_dirs=$n_dirs transcripts=$n_files). Report this and STOP; do not retry." >&2
+    log "ABORT cannot locate transcript for $sid: root_exists=$([[ -d "$PROJECTS" ]] && echo yes || echo NO) project_dirs=$n_dirs transcripts=$n_files"
+    return 1
+  fi
 
   # Compacting a session that just compacted cannot improve on the compaction it already has, and
   # every extra arming types another /compact and throws away more conversational detail. A live

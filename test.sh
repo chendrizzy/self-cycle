@@ -351,6 +351,16 @@ rm -f "$STAMP"
 check  "the stamp is cleaned up"                  test ! -f "$STAMP"
 COMPACT_COOLDOWN=300
 
+echo "== a missing-transcript abort must record what it saw =="
+# The same line printed for an unmounted external volume, a too-new session, and a bogus registry
+# entry. The counts tell them apart; an empty root with a live root is the discriminator.
+check  "the projects root is reachable right now"  test -d "$PROJECTS"
+NDIRS="$(find "$PROJECTS" -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' ')"
+NFILES="$(find "$PROJECTS" -maxdepth 2 -name '*.jsonl' -type f 2>/dev/null | wc -l | tr -d ' ')"
+check  "it counts at least one project dir"        test "$NDIRS" -ge 1
+check  "and at least one transcript"               test "$NFILES" -ge 1
+checkn "a bogus session id resolves to nothing"    test -n "$(resolve_transcript 00000000-DEAD-DEAD-DEAD-000000000000)"
+
 echo
 echo "RESULT pass=$PASS fail=$FAIL"
 [[ $FAIL -eq 0 ]]

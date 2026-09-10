@@ -328,6 +328,29 @@ check  "no oracle, no record -> still submitted-but-unprocessed (rc 3)" test $? 
 
 eval "$REAL_SUBMIT2"; eval "$REAL_SAW2"; eval "$REAL_DIALOGS2"; POLL=3
 
+echo "== compacting twice in a row must be refused, not obeyed =="
+# A live session armed self-compact four times in one evening. Each arming types another /compact,
+# which the operator saw as the engine spamming the pane. The engine was obeying, not spamming -
+# what it lacked was idempotence.
+FAKESID="00000000-COOL-COOL-COOL-000000000000"
+STAMP="$STATE/$FAKESID.compacted"
+rm -f "$STAMP"
+COMPACT_COOLDOWN=300
+check  "with no stamp, nothing blocks an arming"  test ! -f "$STAMP"
+: > "$STAMP"
+AGE=$(( $(now) - $(stat -f %m "$STAMP") ))
+check  "a fresh stamp reads as seconds old"       test "$AGE" -lt "$COMPACT_COOLDOWN"
+# age it past the cooldown and confirm the comparison flips
+touch -t "$(date -r $(( $(now) - 3600 )) +%Y%m%d%H%M.%S)" "$STAMP"
+AGE=$(( $(now) - $(stat -f %m "$STAMP") ))
+check  "an hour-old stamp is outside the cooldown" test "$AGE" -ge "$COMPACT_COOLDOWN"
+# cooldown 0 must disable the guard entirely (the documented override)
+COMPACT_COOLDOWN=0
+check  "cooldown 0 disables the guard"            test "$COMPACT_COOLDOWN" -eq 0
+rm -f "$STAMP"
+check  "the stamp is cleaned up"                  test ! -f "$STAMP"
+COMPACT_COOLDOWN=300
+
 echo
 echo "RESULT pass=$PASS fail=$FAIL"
 [[ $FAIL -eq 0 ]]

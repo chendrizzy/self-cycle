@@ -31,12 +31,21 @@ work: anything you do after this races the compaction.
 ## Reading the result
 
 - `SELFCYCLE_ARMED mode=compact ...` — armed. The watchdog fires in ~8s and runs on its own.
-- `SELFCYCLE_ABORT <reason>` — **nothing was armed.** Tell the user the reason plainly; do not claim
-  the session will compact. Common reasons: not running in a cmux pane, no working `cmux` binary,
+- `SELFCYCLE_ABORT <reason>` — **nothing was armed.** Tell the user the reason plainly, then STOP.
+  Do not re-run the command, do not try a different spelling, and do not reach for `cmux` yourself:
+  every successful arming types another `/compact`, so a retry loop is how a pane ends up being
+  compacted over and over. Do not claim the session will compact. Common reasons: not running in a cmux pane, no working `cmux` binary,
   a cycle already armed for this surface, or the surface is a native (non-terminal) agent surface
   where keystroke injection is impossible.
 
-Progress and the terminal outcome land in `~/.claude/skills/self-cycle/state/selfcycle.log`.
+One of those reasons is deliberate: **a session that compacted in the last 5 minutes is refused.**
+Compacting again cannot improve on the compaction it already has, and each arming costs another
+`/compact` and more lost detail. Override with `SELFCYCLE_COMPACT_COOLDOWN=0` only if you genuinely
+need a second one.
+
+Progress and the terminal outcome land in `~/.claude/skills/self-cycle/state/selfcycle.log`. Lines
+are prefixed with the first 8 characters of the surface id, because every cycle on the machine
+appends to that one file.
 
 ## What the watchdog does
 

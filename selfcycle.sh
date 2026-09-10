@@ -26,6 +26,7 @@ PROJECTS="$HOME/.claude/projects"
 PROCESS_WAIT_SECS="${SELFCYCLE_PROCESS_WAIT_SECS:-600}"  # wait for a PROVEN-submitted message to run
 PROCESS_NOTE_SECS="${SELFCYCLE_PROCESS_NOTE_SECS:-60}"   # how often to log that we are still waiting
 SEND_ATTEMPTS="${SELFCYCLE_SEND_ATTEMPTS:-8}"          # re-injections before giving up on a prompt
+COMPACT_COOLDOWN="${SELFCYCLE_COMPACT_COOLDOWN:-300}"  # refuse to compact a session that just did
 COMPACT_TIMEOUT="${SELFCYCLE_COMPACT_TIMEOUT:-900}"    # wait for compaction to finish
 RESTART_TIMEOUT="${SELFCYCLE_RESTART_TIMEOUT:-240}"    # wait for a respawned session to register
 MOVED_TIMEOUT="${SELFCYCLE_MOVED_TIMEOUT:-180}"        # wait for the session to actually start working
@@ -588,7 +589,14 @@ do_compact() {
     local waited=0 done=0 misses=0
     while (( waited < COMPACT_TIMEOUT )); do
       sleep "$POLL"; waited=$(( waited + POLL ))
-      if saw_compact_summary "$f" "$off"; then log "compaction completed (${waited}s)"; done=1; break; fi
+      if saw_compact_summary "$f" "$off"; then
+        log "compaction completed (${waited}s)"
+        # Stamp it so a second arming a minute later can be refused rather than obeyed. A session
+        # driven by a /goal loop will happily ask to compact again the moment it wakes from this
+        # one, and each arming types another /compact into the pane.
+        : > "$STATE/$(basename "$f" .jsonl).compacted" 2>/dev/null || true
+        done=1; break
+      fi
       if saw_compact_declined "$f" "$off"; then log "compaction declined by Claude Code (nothing to compact)"; outcome="declined"; done=1; break; fi
       if saw_compact_error "$f" "$off"; then log "compaction FAILED (Claude Code reported an error); continuing anyway"; outcome="compact-error"; done=1; break; fi
       # Compaction never restarts the process, so the pid captured at arm time must still be alive.
@@ -719,6 +727,21 @@ cmd_arm() {
   [[ -z "$sid" ]] && { echo "SELFCYCLE_ABORT cannot resolve session id for surface $surf" >&2; return 1; }
   local f; f="$(resolve_transcript "$sid")"
   [[ -z "$f" || ! -f "$f" ]] && { echo "SELFCYCLE_ABORT cannot locate transcript for session $sid" >&2; return 1; }
+
+  # Compacting a session that just compacted cannot improve on the compaction it already has, and
+  # every extra arming types another /compact and throws away more conversational detail. A live
+  # session asked four times in one evening; the engine obeyed each time, which is what an operator
+  # saw as "/compact typed over and over". Refusing is the idempotence this skill was missing.
+  if [[ "$mode" == "compact" && "$COMPACT_COOLDOWN" -gt 0 ]]; then
+    local stamp="$STATE/$sid.compacted" age_c
+    if [[ -f "$stamp" ]]; then
+      age_c=$(( $(now) - $(stat -f %m "$stamp" 2>/dev/null || echo 0) ))
+      if (( age_c < COMPACT_COOLDOWN )); then
+        echo "SELFCYCLE_ABORT this session compacted ${age_c}s ago (cooldown ${COMPACT_COOLDOWN}s) — nothing to gain from compacting again, and each arming types another /compact. Report this and STOP; do not retry. Override with SELFCYCLE_COMPACT_COOLDOWN=0 if you truly need a second compaction." >&2
+        return 1
+      fi
+    fi
+  fi
 
   local resume=""
   if [[ "$mode" == "refresh" ]]; then

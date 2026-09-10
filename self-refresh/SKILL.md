@@ -124,6 +124,13 @@ Terminal outcome lands in `~/.claude/skills/self-cycle/state/selfcycle.log`.
   nothing about a Claude pane.
 - `--resume <id>` keeps the **same** session id and appends to the **same** transcript file, so the
   verification cursor stays valid across the restart.
+- **A large single paste gets COLLAPSED, and the collapsed form is what submits.** Measured: one
+  `cmux send` of 1622 chars rendered as head, an elision, then tail, with the footer offering
+  *"paste again to expand"* — and a live 1726-char continuation prompt submitted in exactly that
+  shape, losing 72% of its body. Head and tail are also the only parts cheap verification checks
+  (a probe of the first chars, a nonce at the end), so it passed as a clean delivery. The engine
+  sends in ~350-char chunks, which the TUI treats as ordinary typing, and verifies the **whole**
+  payload in the transcript. `read-screen` cannot help: the elision *is* the rendering.
 - The `claude_code` status pill is not a liveness signal — use the process table.
 
 ## Recovery

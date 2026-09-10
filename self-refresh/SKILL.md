@@ -48,7 +48,14 @@ the whole reason a session cannot restart itself synchronously.
 
 1. Reads the pane's tracked resume command (`cmux surface resume show`), which carries your session
    id, so `--resume` reopens **this** conversation.
-2. `cmux respawn-pane --surface <id> --command "<resume>"`.
+2. `cmux respawn-pane --workspace <ws> --surface <id> --command "/bin/zsh -lc '<resume>'"`.
+   Two details matter here. `--surface` resolves inside the **default** workspace, so without
+   `--workspace` cmux answers `Surface not found` for a surface it listed moments earlier. And the
+   resume command is relaunched under a **login shell**: cmux's tracked command runs the agent
+   through a non-login `/bin/sh`, so the pane would come back with a stripped PATH (no
+   `~/.local/bin`, `/opt/homebrew/bin` or `~/.volta/bin`). The conversation survives that, but
+   every PATH-dependent hook in the restored session silently breaks — seen as a flood of
+   `Stop hook error: /bin/sh: node: command not found`.
 3. Waits for a new claude process (pid different from the one captured at arm time), answering
    known-safe blocking dialogs on the way: `Resume from summary?` and the folder-trust prompt.
    It deliberately does **not** blanket-press Enter — a tool-permission prompt must never be

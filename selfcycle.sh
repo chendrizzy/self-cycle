@@ -57,6 +57,9 @@ resolve_cmux() {
   return 1
 }
 CMUX_BIN="${SELFCYCLE_CMUX_BIN:-cmux}"
+# respawn resolves --surface within the DEFAULT workspace, so a surface belonging to another
+# workspace is rejected as "Surface not found" even though it plainly exists. Always pass this.
+WS_ARG=""
 
 # Every cmux call is retried: the socket can transiently refuse writes (observed:
 # "Failed to write to socket (Broken pipe, errno 32)") while the app is busy respawning a pane.
@@ -70,6 +73,22 @@ cmuxr() {
     [[ $a -lt 4 ]] && sleep $(( a ))
   done
   printf '%s' "$out"; return 1
+}
+
+# Wrap a command so it runs under a LOGIN shell.
+#
+# cmux's tracked resume command executes the agent through a non-interactive /bin/sh, which never
+# sources the user profile. A pane respawned that way comes back with a stripped PATH: no
+# ~/.local/bin, no /opt/homebrew/bin, no ~/.volta/bin. The conversation survives, but every
+# PATH-dependent hook silently breaks -- observed as a flood of
+#   Stop hook error: /bin/sh: node: command not found
+# because the agent process could no longer find node at all. Verified in an isolated pane:
+#   respawn via `sh -c`   -> node NOT FOUND
+#   respawn via `zsh -lc` -> ~/.local/bin/node
+login_wrap() {
+  local cmd="$1" esc
+  esc=$(printf '%s' "$cmd" | sed "s/'/'\\\\''/g")   # each ' becomes '\\''
+  printf "%s -lc '%s'" "${SELFCYCLE_LOGIN_SHELL:-/bin/zsh}" "$esc"
 }
 
 notify_fail() {
@@ -369,7 +388,7 @@ do_refresh() {
   log "respawning surface $surf (old pid=${oldpid:-unknown})"
   local out rc attempt=1
   while :; do
-    out="$("$CMUX_BIN" respawn-pane --surface "$surf" --command "$resume" 2>&1)"; rc=$?
+    out="$("$CMUX_BIN" respawn-pane $WS_ARG --surface "$surf" --command "$(login_wrap "$resume")" 2>&1)"; rc=$?
     if [[ $rc -eq 0 ]]; then break; fi
     if grep -qi 'background agent' <<<"$out"; then
       log "FAIL surface hosts a background agent; respawn is impossible. Not retrying."
@@ -400,7 +419,7 @@ do_refresh() {
     if [[ -n "$oldpid" ]] && (( waited % 45 == 0 )) && ! surface_has_claude "$surf" && (( respawns < 2 )); then
       respawns=$(( respawns + 1 ))
       log "healing: pane has no claude session at ${waited}s; re-respawning (attempt $respawns/2)"
-      cmuxr respawn-pane --surface "$surf" --command "$resume" >/dev/null 2>&1
+      cmuxr respawn-pane $WS_ARG --surface "$surf" --command "$(login_wrap "$resume")" >/dev/null 2>&1
     fi
   done
   [[ -z "$newpid" ]] && log "no confirmed new pid within ${budget}s; proceeding to verified injection anyway"
@@ -501,8 +520,8 @@ cmd_arm() {
   local armed_pid; armed_pid="$(resolve_armed_pid "$surf" "$sid")" || armed_pid=""
   jq -n --arg m "$mode" --arg s "$surf" --arg sid "$sid" --arg f "$f" --argjson off "$off" \
         --arg n "$nonce" --arg p "$prompt" --arg r "$resume" --argjson t "$(now)" \
-        --arg bin "$CMUX_BIN" --arg pid "$armed_pid" \
-    '{mode:$m, surface:$s, session_id:$sid, transcript:$f, offset:$off, nonce:$n, prompt:$p, resume:$r, armed_at:$t, cmux_bin:$bin, armed_pid:$pid}' \
+        --arg bin "$CMUX_BIN" --arg pid "$armed_pid" --arg ws "${CMUX_WORKSPACE_ID:-}" \
+    '{mode:$m, surface:$s, session_id:$sid, transcript:$f, offset:$off, nonce:$n, prompt:$p, resume:$r, armed_at:$t, cmux_bin:$bin, armed_pid:$pid, workspace:$ws}' \
     > "$env"
 
   # Detach so the watchdog outlives this session. VERIFIED: a double-forked nohup child reparented to
@@ -528,6 +547,8 @@ cmd_watch() {
   off="$(jq -r .offset "$env")";     nonce="$(jq -r .nonce "$env")"
   prompt="$(jq -r .prompt "$env")";  resume="$(jq -r .resume "$env")"
   local armed_pid; armed_pid="$(jq -r '.armed_pid // ""' "$env")"
+  local ws; ws="$(jq -r '.workspace // ""' "$env")"
+  [[ -n "$ws" ]] && WS_ARG="--workspace $ws"
   # Prefer the binary proven working at arm time; re-resolve if it has since gone stale.
   local baked; baked="$(jq -r '.cmux_bin // ""' "$env")"
   if [[ -n "$baked" && -x "$baked" && "$("$baked" ping 2>/dev/null)" == "PONG" ]]; then

@@ -474,6 +474,16 @@ B_NOCOLS="$(prompt_budget "$SURF")"
 check  "no divider found -> conservative fallback"  test "$B_NOCOLS" -eq $(( (71-12)*80*3/4 ))
 eval "$REAL_CMUXR5"
 
+echo "== a diagnostic must never corrupt the log it writes to =="
+# `cut -c` counts BYTES with no locale (env -i), so it split a ─ in half and the whole log became
+# invalid UTF-8 - cat and rtk then refused to read any of it.
+REAL_CMUXR6="$(declare -f cmuxr)"
+cmuxr() { case "$1" in read-screen) printf '─────── box ───────\nline two ── here\n' ;; esac; return 0; }
+EXC="$(screen_excerpt "$SURF" 4)"
+check  "the excerpt is pure ASCII"           test -z "$(printf '%s' "$EXC" | LC_ALL=C tr -d '\11\40-\176')"
+case "$EXC" in (*box*) ok "it still carries the readable text" ;; (*) bad "it still carries the readable text" ;; esac
+eval "$REAL_CMUXR6"
+
 echo
 echo "RESULT pass=$PASS fail=$FAIL"
 [[ $FAIL -eq 0 ]]

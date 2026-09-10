@@ -358,8 +358,13 @@ box_has_text() { local c rc; c="$(box_state "$1")"; rc=$?; (( rc == 0 )) && [[ -
 # A failure the log cannot explain is a defect in its own right, so every give-up path now says what
 # it saw. Cheap: one read-screen we were about to do anyway, trimmed to a single line.
 screen_excerpt() {
+  # Strip to printable ASCII BEFORE cutting. `cut -c` counts bytes when the watchdog runs under
+  # `env -i` with no locale, so it happily split a ─ (3 bytes) in half and wrote a broken sequence
+  # into the log - after which `cat` and every UTF-8 tool refused the whole file with "stream did
+  # not contain valid UTF-8". A diagnostic that makes the log unreadable is worse than no
+  # diagnostic. Dropping the box-drawing runs also makes the excerpts easier to read.
   cmuxr read-screen --surface "$1" --lines "${2:-8}" 2>&1 \
-    | tr -d '\r' | tr '\n' '|' | tr -s ' |' ' |' | cut -c1-320
+    | tr -d '\r' | tr '\n' '|' | tr -s ' |' ' |' | tr -cd '\11\40-\176' | cut -c1-320
 }
 
 # Does the pane render an input box AT ALL?

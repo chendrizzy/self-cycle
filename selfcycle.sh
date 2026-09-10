@@ -113,8 +113,13 @@ login_wrap() {
 
 notify_fail() {
   local surf="$1" msg="$2"
-  cmuxr notify --title "self-cycle FAILED" --body "$msg" --surface "$surf" >/dev/null 2>&1
-  cmuxr trigger-flash --surface "$surf" >/dev/null 2>&1
+  # --workspace defaults to $CMUX_WORKSPACE_ID, which is EMPTY in the detached watchdog because it
+  # runs under `env -i`. Both calls then resolve the surface inside the default workspace and fail
+  # with "not_found: Surface not found" - a real run logged exactly that for trigger-flash, so the
+  # visual alarm never fired on the failure it was there to announce. Same defect already fixed for
+  # respawn-pane; WS_ARG is initialised empty, so passing it unset-safe here costs nothing.
+  cmuxr notify $WS_ARG --title "self-cycle FAILED" --body "$msg" --surface "$surf" >/dev/null 2>&1
+  cmuxr trigger-flash $WS_ARG --surface "$surf" >/dev/null 2>&1
 }
 
 # ---- identity resolution -----------------------------------------------------------------------
@@ -869,9 +874,13 @@ cmd_watch() {
     *) log "FAIL unknown mode $mode"; return 1 ;;
   esac
   rc=$?
-  # Retire the envelope on success. A completed cycle that leaves its envelope behind is later
-  # mistaken by `doctor` for an orphan and re-armed against a pane that may no longer exist.
-  (( rc == 0 )) && rm -f "$env"
+  # Retire the envelope whenever the mode function RETURNS, success or not. Returning at all means
+  # a verdict was reached and announced: every terminal path logs TERMINAL and, on failure, fires
+  # notify_fail. A watchdog that is killed instead - deadline reaper, crash, launchd - never gets
+  # here, so its envelope survives for `doctor`, which is the only case doctor should act on.
+  # Keeping the envelope after a reported failure had doctor re-arm a cycle that had already given
+  # up, injecting the prompt a second time into a box that was still holding the first copy.
+  rm -f "$env"
   return $rc
 }
 

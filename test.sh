@@ -407,6 +407,29 @@ check  "clear_input succeeds on a visibly empty box"  clear_input "$SURF"
 
 eval "$REAL_CMUXR3"; BOX_LINES=300
 
+echo "== the failure alarm must reach the right workspace =="
+# trigger-flash and notify default --workspace to $CMUX_WORKSPACE_ID, which is EMPTY under `env -i`.
+# A real run logged "cmux trigger-flash failed after 4 tries (rc=1): Surface not found" - the alarm
+# for a failure never fired. respawn-pane already carried WS_ARG; these two did not.
+REAL_CMUXR4="$(declare -f cmuxr)"
+FLASH_ARGS=""; NOTIFY_ARGS=""
+cmuxr() {
+  case "$1" in
+    trigger-flash) FLASH_ARGS="$*" ;;
+    notify)        NOTIFY_ARGS="$*" ;;
+  esac
+  return 0
+}
+WS_ARG="--workspace workspace:16"
+notify_fail "$SURF" "test message"
+case "$FLASH_ARGS"  in (*"--workspace workspace:16"*) ok "trigger-flash carries the workspace" ;; (*) bad "trigger-flash carries the workspace" ;; esac
+case "$NOTIFY_ARGS" in (*"--workspace workspace:16"*) ok "notify carries the workspace" ;; (*) bad "notify carries the workspace" ;; esac
+case "$FLASH_ARGS$NOTIFY_ARGS" in (*"--surface $SURF"*) ok "and both still name the surface" ;; (*) bad "and both still name the surface" ;; esac
+WS_ARG=""
+FLASH_ARGS=""; notify_fail "$SURF" "test message"
+case "$FLASH_ARGS" in (*--workspace*) bad "with no workspace known, none is passed" ;; (*) ok "with no workspace known, none is passed" ;; esac
+eval "$REAL_CMUXR4"
+
 echo
 echo "RESULT pass=$PASS fail=$FAIL"
 [[ $FAIL -eq 0 ]]

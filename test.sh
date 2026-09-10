@@ -430,6 +430,31 @@ FLASH_ARGS=""; notify_fail "$SURF" "test message"
 case "$FLASH_ARGS" in (*--workspace*) bad "with no workspace known, none is passed" ;; (*) ok "with no workspace known, none is passed" ;; esac
 eval "$REAL_CMUXR4"
 
+echo "== a prompt taller than the PANE cannot be verified, so it must be refused =="
+# Reading 300 lines deep fixes a box taller than the read window. It does nothing for a box taller
+# than the pane: the marker is then never drawn, and no depth recovers it. MEASURED: surface:25 is
+# 70 lines, surface:12 is 30. The 4403-char prompt that broke made a ~33-line box - fine on the
+# first pane, taller than the whole screen on the second.
+REAL_CMUXR5="$(declare -f cmuxr)"
+PANE_LINES=70
+cmuxr() {
+  case "$1" in read-screen) for i in $(seq 1 "$PANE_LINES"); do printf 'line %d\n' "$i"; done ;; esac
+  return 0
+}
+CHARS_PER_BOX_LINE=180; BOX_CHROME_LINES=12
+B70="$(prompt_budget "$SURF")"
+check  "a 70-line pane yields a budget"            test -n "$B70"
+check  "and it admits the 4403-char prompt"        test "$B70" -ge 4403
+PANE_LINES=30
+B30="$(prompt_budget "$SURF")"
+check  "a 30-line pane yields a smaller budget"    test "$B30" -lt "$B70"
+checkn "and it does NOT admit 4403 chars"          test "$B30" -ge 4403
+check  "the smaller budget is still usable"        test "$B30" -gt 1000
+# An unmeasurable pane must never block a healthy run.
+PANE_LINES=3
+checkn "a pane too small to measure yields nothing" prompt_budget "$SURF"
+eval "$REAL_CMUXR5"
+
 echo
 echo "RESULT pass=$PASS fail=$FAIL"
 [[ $FAIL -eq 0 ]]

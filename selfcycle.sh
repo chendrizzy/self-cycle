@@ -33,6 +33,13 @@ MOVED_TIMEOUT="${SELFCYCLE_MOVED_TIMEOUT:-180}"        # wait for the session to
 DEADLINE_SECS="${SELFCYCLE_DEADLINE_SECS:-1800}"       # absolute cap; watchdog always exits by this
 ARM_DELAY="${SELFCYCLE_ARM_DELAY:-8}"                  # let the caller finish its turn first
 BOX_LINES="${SELFCYCLE_BOX_LINES:-300}"                # read-screen depth; the box grows with its text
+# Verification needs the ❯ marker on screen. Reading deeper fixes a box taller than the read window,
+# but NOT a box taller than the PANE: past that the marker is not rendered at all and no depth
+# recovers it. Panes vary wildly - two live panes measured 70 and 30 lines. Calibrated from the one
+# real failure: 4403 chars occupied ~24 content lines, i.e. ~180 chars per rendered line. That fits
+# a 70-line pane and cannot fit a 30-line one.
+CHARS_PER_BOX_LINE="${SELFCYCLE_CHARS_PER_BOX_LINE:-180}"
+BOX_CHROME_LINES="${SELFCYCLE_BOX_CHROME_LINES:-12}"   # footer, borders and status rows below the box
 BOX_WAIT_SECS="${SELFCYCLE_BOX_WAIT_SECS:-420}"   # wait for a respawned pane to render its input box
 SEND_CHUNK="${SELFCYCLE_SEND_CHUNK:-350}"          # max chars per cmux send; see send_chunked()
 POLL="${SELFCYCLE_POLL:-3}"
@@ -488,6 +495,18 @@ compact_effect_seen() {
   return 1
 }
 
+# Largest prompt whose delivery this pane can actually prove. Empty + rc 1 when the pane cannot be
+# measured, because an unavailable measurement must never block a healthy run.
+prompt_budget() {
+  local surf="$1" lines
+  lines="$( ( set +o pipefail
+    cmuxr read-screen --surface "$surf" --lines "$BOX_LINES" 2>/dev/null | wc -l | tr -d ' ' ) )"
+  [[ -z "$lines" ]] && return 1
+  (( lines < BOX_CHROME_LINES + 4 )) && return 1
+  printf '%s' "$(( (lines - BOX_CHROME_LINES) * CHARS_PER_BOX_LINE ))"
+  return 0
+}
+
 submit_until_seen() {
   local surf="$1" f="$2" off="$3" text="$4" needle="$5" label="$6" whole="${7:-}" alt="${8:-}"
   local attempt rc waited resend next_note sent=0
@@ -775,6 +794,15 @@ cmd_arm() {
         return 1
       fi
     fi
+  fi
+
+  # A prompt too tall for the pane cannot be verified, so refuse it instead of injecting something
+  # whose delivery we could never prove. Unlike every other ABORT, this one IS worth one retry:
+  # shorten the prompt and run the command again.
+  local budget
+  if budget="$(prompt_budget "$surf")" && (( ${#prompt} > budget )); then
+    echo "SELFCYCLE_ABORT continuation prompt is ${#prompt} chars, but this pane can only render about $budget before the input box grows taller than the screen and its ❯ marker stops being drawn — at which point delivery cannot be verified. SHORTEN the prompt to under $budget chars and run the command again (this is the one ABORT worth retrying, once)." >&2
+    return 1
   fi
 
   local resume=""

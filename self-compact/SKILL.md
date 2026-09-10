@@ -38,6 +38,12 @@ work: anything you do after this races the compaction.
   a cycle already armed for this surface, or the surface is a native (non-terminal) agent surface
   where keystroke injection is impossible.
 
+One of those reasons IS worth one retry: **a prompt too tall for the pane.** Verification needs the
+`❯` marker on screen, and once the box grows taller than the pane the marker stops being drawn
+entirely — no read depth recovers it. Panes vary a lot (two live panes measured 70 and 30 lines), so
+the budget is computed per pane; the abort tells you the number. Shorten the prompt and run it again.
+Short prompts are better anyway: name the task, the next concrete step, and what must not be redone.
+
 One of those reasons is deliberate: **a session that compacted in the last 5 minutes is refused.**
 Compacting again cannot improve on the compaction it already has, and each arming costs another
 `/compact` and more lost detail. Override with `SELFCYCLE_COMPACT_COOLDOWN=0` only if you genuinely

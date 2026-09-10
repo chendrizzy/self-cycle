@@ -49,8 +49,13 @@ It runs detached (reparented to launchd), so it survives anything that happens t
    - `<local-command-stderr>Error during compaction: ...` → failed, stop waiting immediately
 3. Sends your continuation prompt **on every one of those paths, including failure**, so the session
    is never left idle with no instruction.
-4. Confirms the prompt was actually consumed (a new `user` record carrying a unique nonce) and that
-   an `assistant` turn followed. If not, it re-injects, up to 8 attempts.
+4. Confirms the prompt was actually consumed, in **two layers**:
+   - **keystroke level** — after typing, that the text is really in the input box; after Enter,
+     that the box emptied. A just-respawned pane replaying its transcript will accept the paste but
+     drop the Enter, and this catches that in seconds and re-presses without retyping.
+   - **transcript level** — a new `user` record carrying a unique nonce, then an `assistant` turn.
+   Both layers are needed: the transcript alone cannot tell our Enter from a human's, so
+   transcript-only verification once scored an operator's manual rescue as its own success.
 
 If it still cannot deliver, it fires a `cmux notify` and flashes the pane. It never fails silently.
 

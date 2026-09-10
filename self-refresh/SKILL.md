@@ -53,8 +53,13 @@ the whole reason a session cannot restart itself synchronously.
    known-safe blocking dialogs on the way: `Resume from summary?` and the folder-trust prompt.
    It deliberately does **not** blanket-press Enter — a tool-permission prompt must never be
    auto-approved by a restart watchdog.
-4. Sends your continuation prompt, then proves it was consumed: a new `user` record in the
-   transcript carrying a unique nonce, followed by an `assistant` turn. Up to 8 re-injections.
+4. Sends your continuation prompt, then confirms it landed, in **two layers**:
+   - **keystroke level** — after typing, that the text is really in the input box; after Enter,
+     that the box emptied. A just-respawned pane replaying its transcript will accept the paste but
+     drop the Enter, and this catches that in seconds and re-presses without retyping.
+   - **transcript level** — a new `user` record carrying a unique nonce, then an `assistant` turn.
+   Both layers are needed: the transcript alone cannot tell our Enter from a human's, so
+   transcript-only verification once scored an operator's manual rescue as its own success.
 
 Terminal outcome lands in `~/.claude/skills/self-cycle/state/selfcycle.log`.
 

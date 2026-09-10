@@ -81,9 +81,17 @@ Terminal outcome lands in `~/.claude/skills/self-cycle/state/selfcycle.log`.
 
 ## Why it does not stall
 
-- **No readiness detection.** It never guesses from footer text whether the restored TUI is ready.
-  It injects and re-injects until the transcript proves the prompt was consumed. Keystrokes sent to
-  a still-booting pane are harmless no-ops the retry loop absorbs.
+- **No readiness guessing from chrome.** It never reads footer text to decide whether the restored
+  TUI is ready. It injects and re-injects until the transcript proves the prompt was consumed.
+- **It does wait for the input box to exist, and that wait is not an attempt.** This is the one
+  thing it must check, because "the box is empty" and "there is no box yet" look identical from
+  outside — both read as no text. A session restoring a large transcript (~10 MB takes minutes)
+  has no box, so typing into it can never verify. Treating that as a failed injection once cost a
+  real refresh its entire 8-attempt budget in four minutes, and the continuation prompt was never
+  delivered. Now it polls for a `❯` line first, patiently (default 7 minutes,
+  `SELFCYCLE_BOX_WAIT_SECS`), clearing dialogs while it waits, and only then types. If no box ever
+  appears the pane is genuinely broken, so it stops immediately and notifies rather than retrying
+  into the hard deadline.
 - The continuation prompt is sent on **every** terminal path, including failures.
 - Every `cmux` call retries 4x with backoff; a hard 30-minute deadline bounds the watchdog; a
   per-surface lock stops two cycles racing.

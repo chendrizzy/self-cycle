@@ -61,9 +61,13 @@ If it still cannot deliver, it fires a `cmux notify` and flashes the pane. It ne
 
 ## Why it does not stall
 
-- **No readiness detection.** It never guesses whether the TUI is ready from footer text, which
-  changes between releases. It injects and then proves the injection was consumed, retrying until
-  it is. Keystrokes sent to a busy or not-yet-ready pane are harmless.
+- **No readiness guessing from chrome.** It never reads footer text to decide whether the TUI is
+  ready, because that text changes between releases. It injects and then proves the injection was
+  consumed, retrying until it is. Keystrokes sent to a busy pane are harmless.
+- **One exception, and it is structural: it waits for the input box to exist.** A pane with no
+  `❯` line cannot be typed into at all, so waiting for one is not counted as an injection attempt
+  (default budget 7 minutes, `SELFCYCLE_BOX_WAIT_SECS`). This matters far more after a restart than
+  after a compaction, but the same code path serves both.
 - Injecting mid-turn is safe: Claude Code **queues** typed text plus Enter and runs it after the
   current turn. It does not interrupt and is not dropped.
 - Every `cmux` call retries 4x with backoff, because socket writes can transiently fail.

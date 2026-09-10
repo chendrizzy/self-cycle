@@ -41,6 +41,11 @@ echo "== transcript oracles: positive =="
 FIRSTUSER="$(tx_new "$TX" 0 | jq -r 'select(.type=="user" and (.isMeta!=true)) | (.message.content // "") | (if type=="array" then (map(.text? // "")|join(" ")) else tostring end)' 2>/dev/null | grep -v '^$' | head -1 | cut -c1-24)"
 echo "  probing for literal: '$FIRSTUSER'"
 check "saw_user_text finds a real user message"  saw_user_text "$TX" 0 "$FIRSTUSER"
+# This suite runs with `set -o pipefail` ON DELIBERATELY. grep -q short-circuits and SIGPIPEs jq,
+# so without the pipefail-immune subshells in the oracles a real match is reported as no-match --
+# which would make the watchdog re-inject a prompt that already landed. Do not "fix" a failure here
+# by turning pipefail off; fix the oracle.
+case "$(set -o | grep pipefail)" in *on*) ok "the suite still runs with pipefail on";; *) bad "pipefail was disabled; the oracle regression test is now blind";; esac
 check "saw_assistant_after sees assistant turns" saw_assistant_after "$TX" 0
 
 echo "== transcript oracles: negative (must not false-positive) =="
@@ -101,6 +106,49 @@ CR="$(printf 'a\r\nb')"
 check  "carriage returns are flattened too"   test "$(nl_count "$(flatten_prompt "$CR")")" -eq 0
 REAL="$(printf 'Continue the work.\n\n- step one\n- step two\n\n1. do this\n2. then that')"
 check  "a realistic continuation prompt flattens clean" test "$(nl_count "$(flatten_prompt "$REAL")")" -eq 0
+
+echo "== input-box readiness: 'not ready yet' is not 'not accepting input' =="
+# The defect this replaces: a pane still restoring a big transcript has NO input box, input_line()
+# returned "" (same as an empty box), the probe could not match, and submit() called that "pane not
+# accepting input" - spending a real injection attempt on mere waiting. Eight attempts expired in
+# four minutes and the continuation prompt was never delivered.
+#
+# Stubbed screens, so this stays read-only: nothing is typed and no pane is touched.
+FAKE_SCREEN=""
+SENT=0
+cmuxr() {
+  case "${2:-}" in
+    read-screen|--surface) : ;;
+  esac
+  case "$1" in
+    read-screen) printf '%s' "$FAKE_SCREEN" ;;
+    send|send-key) SENT=$((SENT+1)) ;;
+  esac
+  return 0
+}
+LOG="$FIX/readiness.log"; : > "$LOG"
+
+READY="$(printf 'some output\n\n❯ \n  ? for shortcuts')"
+RESTORING="$(printf 'Restoring conversation...\n\n  ctrl+c to exit')"
+DIALOG="$(printf 'Do you trust the files in this folder?\n  ❯ 1. Yes, I trust this folder\n    2. No, exit')"
+
+FAKE_SCREEN="$READY";     check  "input_box_ready sees a rendered input box"      input_box_ready "$SURF"
+FAKE_SCREEN="$RESTORING"; checkn "input_box_ready is false while pane restores"   input_box_ready "$SURF"
+FAKE_SCREEN="$DIALOG";    checkn "an indented dialog selector is not an input box" input_box_ready "$SURF"
+
+BOX_WAIT_SECS=6; POLL=1
+FAKE_SCREEN="$READY"
+check  "wait_for_input_box returns at once when ready"   wait_for_input_box "$SURF"
+FAKE_SCREEN="$RESTORING"
+checkn "wait_for_input_box gives up on a box-less pane"  wait_for_input_box "$SURF"
+
+# The contract submit_until_seen depends on: rc 2 means "no box", which is terminal and distinct
+# from rc 1 ("typed but did not land"), which is worth retrying.
+SENT=0; submit "$SURF" "hello"; rc=$?
+check  "submit returns 2 (not 1) on a never-ready pane"  test "$rc" -eq 2
+check  "submit types nothing into a box-less pane"       test "$SENT" -eq 0
+check  "the log says 'no input box', not 'not accepting input'" grep -q 'no input box' "$LOG"
+checkn "the misleading old message is not logged"        grep -q 'never appeared in the input box' "$LOG"
 
 echo
 echo "RESULT pass=$PASS fail=$FAIL"

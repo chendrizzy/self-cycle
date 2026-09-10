@@ -30,6 +30,7 @@ RESTART_TIMEOUT="${SELFCYCLE_RESTART_TIMEOUT:-240}"    # wait for a respawned se
 MOVED_TIMEOUT="${SELFCYCLE_MOVED_TIMEOUT:-180}"        # wait for the session to actually start working
 DEADLINE_SECS="${SELFCYCLE_DEADLINE_SECS:-1800}"       # absolute cap; watchdog always exits by this
 ARM_DELAY="${SELFCYCLE_ARM_DELAY:-8}"                  # let the caller finish its turn first
+BOX_WAIT_SECS="${SELFCYCLE_BOX_WAIT_SECS:-420}"   # wait for a respawned pane to render its input box
 POLL="${SELFCYCLE_POLL:-3}"
 
 DEFAULT_PROMPT='Your session was just cycled by self-cycle (this is an automated continuation prompt, not a new task). Your conversation was preserved. Re-read your most recent context — including any active /goal, todo list, and the last few messages — and CONTINUE the outstanding work exactly where you left off. Do not restart anything from scratch, do not re-run work that already completed, and do not ask the user what to do next; if the prior work is finished, say so briefly and stop.'
@@ -126,13 +127,21 @@ tx_new() {
 # true". Asking jq for a boolean per record therefore reports the verdict of the final record only —
 # which made this return false whenever the nonce was not in the very last message, causing endless
 # re-injection. So jq only EXTRACTS text and grep decides, because grep -q is genuinely any-match.
+# WHY EVERY grep -q PIPELINE BELOW RUNS IN A `set +o pipefail` SUBSHELL:
+# grep -q stops reading at the first match, which closes the pipe and kills the upstream jq with
+# SIGPIPE (141). Under `set -o pipefail` the pipeline then reports 141 even though grep exited 0 —
+# so a genuine MATCH is reported as NO MATCH. That is the same failure class as the old `jq -e`
+# any-match bug: a false negative here makes the watchdog re-inject a prompt that already landed,
+# forever. This engine does not set pipefail, but any sourcing caller may, and one did: the test
+# suite. Neutralising it locally makes the oracles give the same answer in every shell.
 saw_user_text() {
   local f="$1" off="$2" needle="$3"
-  tx_new "$f" "$off" \
-    | jq -r 'select(.type=="user" and (.isMeta != true))
-             | (.message.content // "")
-             | (if type=="array" then (map(.text? // "") | join(" ")) else tostring end)' 2>/dev/null \
-    | grep -qF -- "$needle"
+  ( set +o pipefail
+    tx_new "$f" "$off" \
+      | jq -r 'select(.type=="user" and (.isMeta != true))
+               | (.message.content // "")
+               | (if type=="array" then (map(.text? // "") | join(" ")) else tostring end)' 2>/dev/null \
+      | grep -qF -- "$needle" )
 }
 
 saw_compact_summary() {
@@ -146,16 +155,18 @@ saw_compact_summary() {
 #    "content":"<local-command-stderr>Error during compaction: ...</local-command-stderr>"}
 # Without this the watchdog waits out the whole COMPACT_TIMEOUT (900s) on an already-dead compaction.
 saw_compact_error() {
-  tx_new "$1" "$2" \
-    | jq -r 'select(.type=="system" and .subtype=="local_command") | (.content // "") | tostring' 2>/dev/null \
-    | grep -qiE 'Error during compaction|Compaction failed|failed to compact'
+  ( set +o pipefail
+    tx_new "$1" "$2" \
+      | jq -r 'select(.type=="system" and .subtype=="local_command") | (.content // "") | tostring' 2>/dev/null \
+      | grep -qiE 'Error during compaction|Compaction failed|failed to compact' )
 }
 
 saw_compact_declined() {
   # same any-match reasoning as saw_user_text: extract with jq, decide with grep
-  tx_new "$1" "$2" \
-    | jq -r 'select(.type=="system" and .subtype=="local_command") | (.content // "") | tostring' 2>/dev/null \
-    | grep -qiE 'Not enough messages to compact|No conversation to compact|Nothing to compact'
+  ( set +o pipefail
+    tx_new "$1" "$2" \
+      | jq -r 'select(.type=="system" and .subtype=="local_command") | (.content // "") | tostring' 2>/dev/null \
+      | grep -qiE 'Not enough messages to compact|No conversation to compact|Nothing to compact' )
 }
 
 saw_assistant_after() {                   # session actually started working again
@@ -261,6 +272,40 @@ input_line() {
     | grep -E '^❯' | tail -1 | sed 's/^❯[[:space:]]*//; s/[[:space:]]*$//'
 }
 
+# Does the pane render an input box AT ALL?
+#
+# input_line() returns the empty string for two completely different situations: an empty box, and
+# no box at all. Anchoring on '^❯' with no leading whitespace keeps this specific to the input
+# line -- a dialog's selected option is also marked with ❯, but indented.
+input_box_ready() {
+  ( set +o pipefail
+    cmuxr read-screen --surface "$1" --lines 30 2>/dev/null | grep -qE '^❯' )
+}
+
+# Wait for that box to exist. Waiting is NOT an injection attempt.
+#
+# This is the failure this function exists to prevent: a session restoring a ~10 MB transcript
+# takes MINUTES to render its input line. submit() typed into that void, could not find its own
+# probe, and reported "pane not accepting input" -- spending a real attempt on what was only "not
+# ready yet". A live /self-refresh burned its whole 8-attempt budget in four minutes that way and
+# never delivered the continuation prompt at all.
+#
+# Dialogs are cleared while we wait: a trust prompt is exactly the state in which no input box
+# exists, and it will not go away on its own.
+wait_for_input_box() {
+  local surf="$1" waited=0 round=0
+  while (( waited < BOX_WAIT_SECS )); do
+    if input_box_ready "$surf"; then
+      (( waited > 0 )) && log "input box rendered after ${waited}s of waiting (not counted as an attempt)"
+      return 0
+    fi
+    (( round % 10 == 0 )) && handle_dialogs "$surf"
+    sleep "$POLL"; waited=$(( waited + POLL )); round=$(( round + 1 ))
+  done
+  log "WARN no input box after ${waited}s; this pane is not accepting input"
+  return 1
+}
+
 # Type text and submit, verifying BOTH halves at the keystroke level.
 #
 # Why this is not just "send then press enter": a session that has just respawned is still
@@ -279,6 +324,10 @@ submit() {
   local probe attempt line
   # a distinctive prefix of our own text, so we never act on something the user typed
   probe="$(printf '%s' "$text" | cut -c1-24)"
+
+  # Never type into a pane with no input box: that is "not ready", not "not accepting input".
+  # rc 2 tells submit_until_seen this is terminal, not worth another attempt.
+  wait_for_input_box "$surf" || return 2
 
   clear_input "$surf"
   cmuxr send --surface "$surf" "$text" >/dev/null 2>&1 || return 1
@@ -311,13 +360,20 @@ submit() {
 # This is the heart of the design: no readiness detection, just proof-or-retry.
 submit_until_seen() {
   local surf="$1" f="$2" off="$3" text="$4" needle="$5" label="$6"
-  local attempt waited
+  local attempt waited rc
   for (( attempt = 1; attempt <= SEND_ATTEMPTS; attempt++ )); do
     handle_dialogs "$surf"
     # If submit() could not even get the text in and submitted, there is nothing to wait for.
     # Retry promptly instead of burning a whole SEND_VERIFY_SECS window on a keystroke we know
     # never landed — this is what made a dropped Enter cost 45s of dead time on a restarted pane.
-    if ! submit "$surf" "$text"; then
+    submit "$surf" "$text"; rc=$?
+    if (( rc == 2 )); then
+      # BOX_WAIT_SECS of polling already proved this pane renders no input box. Further attempts
+      # would each re-wait the same budget and hit the hard deadline, which skips the notify path.
+      log "FAIL $label cannot be injected: no input box after ${BOX_WAIT_SECS}s"
+      return 1
+    fi
+    if (( rc != 0 )); then
       log "WARN $label injection did not register on attempt $attempt/$SEND_ATTEMPTS; retrying shortly"
       sleep "$POLL"
       continue

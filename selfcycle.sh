@@ -31,6 +31,7 @@ MOVED_TIMEOUT="${SELFCYCLE_MOVED_TIMEOUT:-180}"        # wait for the session to
 DEADLINE_SECS="${SELFCYCLE_DEADLINE_SECS:-1800}"       # absolute cap; watchdog always exits by this
 ARM_DELAY="${SELFCYCLE_ARM_DELAY:-8}"                  # let the caller finish its turn first
 BOX_WAIT_SECS="${SELFCYCLE_BOX_WAIT_SECS:-420}"   # wait for a respawned pane to render its input box
+SEND_CHUNK="${SELFCYCLE_SEND_CHUNK:-350}"          # max chars per cmux send; see send_chunked()
 POLL="${SELFCYCLE_POLL:-3}"
 
 DEFAULT_PROMPT='Your session was just cycled by self-cycle (this is an automated continuation prompt, not a new task). Your conversation was preserved. Re-read your most recent context — including any active /goal, todo list, and the last few messages — and CONTINUE the outstanding work exactly where you left off. Do not restart anything from scratch, do not re-run work that already completed, and do not ask the user what to do next; if the prior work is finished, say so briefly and stop.'
@@ -355,6 +356,36 @@ wait_for_input_box() {
   return 1
 }
 
+# Send text in small pieces instead of one big paste.
+#
+# MEASURED, not guessed: a single `cmux send` of 1622 chars into a Claude Code pane produced a box
+# that rendered "M0000 M0020 M0040" ... "M1140" onward, with the middle 1100 chars elided and the
+# footer offering "paste again to expand". A live continuation prompt of ~1726 chars was then
+# submitted in exactly that shape - its first ~350 chars, a hole, and its last ~135 chars including
+# the nonce - so 72% of the instruction was lost. The TUI collapses a large paste, and what gets
+# submitted is the collapsed form.
+#
+# Both verification layers missed it, structurally: submit() checks a 24-char probe (the head) and
+# submit_until_seen() checked the nonce (the tail). Head and tail were exactly the two parts that
+# survived. read-screen cannot close that gap either, because the elision IS the rendering.
+#
+# So keep every send small enough that the TUI treats it as ordinary typing. Chunks accumulate in
+# the box; only a newline would submit, and flatten_prompt has already removed those.
+send_chunked() {
+  # Assignments are split across lines on purpose: `local a="$2" n=${#a}` reads $a before the
+  # declaration completes and aborts under `set -u`.
+  local surf="$1" text="$2"
+  local n i piece
+  n=${#text}; i=0
+  while (( i < n )); do
+    piece="${text:$i:$SEND_CHUNK}"
+    cmuxr send --surface "$surf" "$piece" >/dev/null 2>&1 || return 1
+    i=$(( i + SEND_CHUNK ))
+    (( i < n )) && sleep 1
+  done
+  return 0
+}
+
 # Type text and submit, verifying BOTH halves at the keystroke level.
 #
 # Why this is not just "send then press enter": a session that has just respawned is still
@@ -379,7 +410,7 @@ submit() {
   wait_for_input_box "$surf" || return 2
 
   clear_input "$surf"
-  cmuxr send --surface "$surf" "$text" >/dev/null 2>&1 || return 1
+  send_chunked "$surf" "$text" || return 1
 
   # Wait for the paste to actually land. Scale with length: a long prompt streams in.
   local settle=$(( ${#text} / 400 + 1 )); (( settle > 6 )) && settle=6
@@ -410,8 +441,12 @@ submit() {
 
 # Inject <text> and keep re-injecting until the transcript proves it was consumed.
 # This is the heart of the design: no readiness detection, just proof-or-retry.
+# <needle> is the cheap tail marker; <whole> (optional) is the ENTIRE flattened payload that must
+# be present for delivery to count. Without <whole>, a paste the TUI collapsed to head+tail passes,
+# because the nonce rides on the tail - which is exactly how a 72%-truncated prompt was logged as
+# "OK continuation-prompt consumed (attempt 1, 3s)".
 submit_until_seen() {
-  local surf="$1" f="$2" off="$3" text="$4" needle="$5" label="$6"
+  local surf="$1" f="$2" off="$3" text="$4" needle="$5" label="$6" whole="${7:-}"
   local attempt waited rc
   for (( attempt = 1; attempt <= SEND_ATTEMPTS; attempt++ )); do
     handle_dialogs "$surf"
@@ -434,6 +469,12 @@ submit_until_seen() {
     while (( waited < SEND_VERIFY_SECS )); do
       sleep "$POLL"; waited=$(( waited + POLL ))
       if saw_user_text "$f" "$off" "$needle"; then
+        # The nonce landed. Did ALL of it land? Any-match over the window, so once a complete copy
+        # arrives this passes even though the truncated copy is still on disk ahead of it.
+        if [[ -n "$whole" ]] && ! saw_user_text "$f" "$off" "$whole"; then
+          log "WARN $label arrived TRUNCATED (nonce present, body incomplete) on attempt $attempt/$SEND_ATTEMPTS; re-injecting"
+          break
+        fi
         log "OK $label consumed (attempt $attempt, ${waited}s)"
         return 0
       fi
@@ -571,7 +612,10 @@ finish() {
   local full="$prompt
 
 [self-cycle:$nonce]"
-  if ! submit_until_seen "$surf" "$f" "$off" "$full" "$nonce" "continuation-prompt"; then
+  # Pass the flattened payload as the completeness proof: submit() flattens before sending, so this
+  # is the exact byte sequence that must appear in the transcript.
+  local flat; flat="$(flatten_prompt "$full")"
+  if ! submit_until_seen "$surf" "$f" "$off" "$full" "$nonce" "continuation-prompt" "$flat"; then
     notify_fail "$surf" "self-cycle: the continuation prompt could not be delivered. Session may be idle — check it."
     log "TERMINAL outcome=$outcome continuation=UNDELIVERED"
     return 1

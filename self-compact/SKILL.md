@@ -93,6 +93,14 @@ If it still cannot deliver, it fires a `cmux notify` and flashes the pane. It ne
   it gets flattened for you — but never assume newlines survive. A *shell* pane behaves the
   opposite way (newlines are literal text there), so testing injection against a shell proves
   nothing about a Claude pane.
+- **A large single paste gets COLLAPSED, and the collapsed form is what submits.** Measured: one
+  `cmux send` of 1622 chars rendered as head, then an elision, then tail, with the footer offering
+  *"paste again to expand"* — and a live 1726-char continuation prompt was submitted in exactly
+  that shape, losing 72% of its body. Head and tail are also the only parts cheap verification
+  checks (a probe of the first chars, a nonce at the end), so it passed as a clean delivery. The
+  engine therefore sends in ~350-char chunks, which the TUI treats as ordinary typing and does not
+  collapse, and it verifies the **whole** payload in the transcript rather than just the nonce.
+  `read-screen` cannot help here: the elision *is* the rendering.
 - The `claude_code` status pill is **not** a liveness signal: it has two writers with different
   vocabularies and is often missing for a perfectly healthy session. Use the process table.
 

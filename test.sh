@@ -223,6 +223,37 @@ echo "== doctor retires an envelope whose surface moved on =="
 check  "a bogus surface resolves to no session"  test -z "$(resolve_session "$FAKESURF")"
 checkn "and so cannot match an envelope's session id" test "$(resolve_session "$FAKESURF")" = "some-session-id"
 
+echo "== long pastes: chunking, and detecting a collapsed one =="
+# MEASURED: one cmux send of 1622 chars made the TUI render head..tail with the middle elided and
+# the footer offering "paste again to expand", and the submitted message had that same shape - a
+# live 1726-char continuation prompt lost 72% of its body. Head and tail were the only parts that
+# survived, which are precisely the two things the old verification checked (24-char probe, nonce).
+CHUNKS=""
+# cmuxr send --surface <id> <text>  ->  the payload is $4, not $3
+cmuxr() { case "$1" in send) CHUNKS="$CHUNKS$4";; esac; return 0; }
+LONG="$(awk 'BEGIN{for(i=0;i<85;i++)printf "M%04d..............", i*20}')"
+SEND_CHUNK=350
+send_chunked "$SURF" "$LONG"
+check  "chunked send transmits every character"   test "$CHUNKS" = "$LONG"
+check  "chunked send loses no length"             test "${#CHUNKS}" -eq "${#LONG}"
+CHUNKS=""; SEND_CHUNK=100; send_chunked "$SURF" "abcdefghij"
+check  "a payload under one chunk sends once"     test "$CHUNKS" = "abcdefghij"
+CHUNKS=""; SEND_CHUNK=4; send_chunked "$SURF" "abcdefghij"
+check  "an exact-multiple boundary is not dropped" test "$CHUNKS" = "abcdefghij"
+eval "$REAL_CMUXR"
+
+# The discrimination the completeness check relies on: a head+tail copy carries the nonce but not
+# the body, so nonce-only verification passes on it and full-payload verification does not.
+WHOLE="please do the first thing and then the second thing and then report back [self-cycle:$NONCE]"
+CUT="please do the first thi and then report back [self-cycle:$NONCE]"
+printf '{"type":"user","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$CUT"   > "$FIX/cut.jsonl"
+printf '{"type":"user","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$CUT"   > "$FIX/whole.jsonl"
+printf '{"type":"user","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$WHOLE" >> "$FIX/whole.jsonl"
+check  "nonce-only check passes on a TRUNCATED copy (this WAS the bug)" saw_user_text "$FIX/cut.jsonl" 0 "$NONCE"
+checkn "full-payload check rejects a TRUNCATED copy"                    saw_user_text "$FIX/cut.jsonl" 0 "$WHOLE"
+check  "full-payload check accepts a complete copy"                     saw_user_text "$FIX/whole.jsonl" 0 "$WHOLE"
+check  "and still finds it when a truncated copy came first"            saw_user_text "$FIX/whole.jsonl" 0 "$WHOLE"
+
 echo
 echo "RESULT pass=$PASS fail=$FAIL"
 [[ $FAIL -eq 0 ]]

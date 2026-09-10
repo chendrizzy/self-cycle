@@ -61,9 +61,15 @@ the whole reason a session cannot restart itself synchronously.
    It deliberately does **not** blanket-press Enter — a tool-permission prompt must never be
    auto-approved by a restart watchdog.
 4. Sends your continuation prompt, then confirms it landed, in **two layers**:
-   - **keystroke level** — after typing, that the text is really in the input box; after Enter,
-     that the box emptied. A just-respawned pane replaying its transcript will accept the paste but
-     drop the Enter, and this catches that in seconds and re-presses without retyping.
+   - **keystroke level** — the box goes empty → holds text → empty again. It checks those
+     **transitions**, never the content: the box grows with what is in it, and once it is taller
+     than the screen it scrolls, so the opening characters of a long prompt are often nowhere on
+     screen. Matching a probe against the marker line reported "typed text never appeared" for a
+     4403-char prompt sitting right there, and returned before pressing Enter — which is how
+     prompts ended up hanging unsent. It also reads 300 lines deep (`SELFCYCLE_BOX_LINES`), because
+     a 4403-char prompt put the `❯` marker 32 lines from the bottom, outside the old 30-line window.
+     A just-respawned pane replaying its transcript will accept the paste but drop the Enter, and
+     the empty-again check catches that in seconds and re-presses without retyping.
    - **transcript level** — a new `user` record carrying a unique nonce, then an `assistant` turn **positioned after that nonce record**.
    Both layers are needed: the transcript alone cannot tell our Enter from a human's, so
    transcript-only verification once scored an operator's manual rescue as its own success.

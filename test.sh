@@ -361,6 +361,52 @@ check  "it counts at least one project dir"        test "$NDIRS" -ge 1
 check  "and at least one transcript"               test "$NFILES" -ge 1
 checkn "a bogus session id resolves to nothing"    test -n "$(resolve_transcript 00000000-DEAD-DEAD-DEAD-000000000000)"
 
+echo "== a box taller than the read window must still be seen (the hanging-prompt defect) =="
+# MEASURED on a live pane: a 4403-char continuation prompt rendered the box 32 lines tall. At
+# --lines 30 the marker was not in the window at all, so the box read as EMPTY, submit() reported
+# "typed text never appeared" and returned BEFORE pressing Enter - the prompt hung there unsent.
+REAL_CMUXR3="$(declare -f cmuxr)"
+TALL_SCREEN=""; ASKED_LINES=""
+cmuxr() {
+  case "$1" in
+    read-screen)
+      # record the depth requested, and only reveal the marker when it is deep enough
+      shift; while [[ $# -gt 0 ]]; do [[ "$1" == "--lines" ]] && { ASKED_LINES="$2"; }; shift; done
+      if [[ "$ASKED_LINES" -ge 40 ]]; then printf '%s' "$TALL_SCREEN"
+      else printf '%s' "$(printf '%s' "$TALL_SCREEN" | tail -30)"; fi ;;
+  esac
+  return 0
+}
+# marker 32 lines from the bottom, exactly like the live measurement
+TALL_SCREEN="$(printf '❯ middle of a very long prompt\n'; for i in $(seq 1 31); do printf 'wrapped line %d\n' "$i"; done)"
+BOX_LINES=30
+checkn "at depth 30 the tall box is invisible"        box_visible "$SURF"
+BOX_LINES=300
+check  "at depth 300 the tall box is seen"            box_visible "$SURF"
+check  "and its marker line reports the text on it"   test -n "$(box_state "$SURF")"
+check  "so it counts as holding text"                 box_has_text "$SURF"
+checkn "and is not mistaken for empty"                box_empty "$SURF"
+
+# The discrimination the old code could not make: unseen box vs seen-and-empty.
+TALL_SCREEN="$(printf 'some output\n❯ \n  ? for shortcuts')"
+check  "a visible empty box is empty"                 box_empty "$SURF"
+checkn "a visible empty box does not hold text"       box_has_text "$SURF"
+check  "and it is still visible"                      box_visible "$SURF"
+TALL_SCREEN="$(printf 'Restoring conversation...\n  ctrl+c to exit')"
+checkn "a box-less pane is not visible"               box_visible "$SURF"
+checkn "and must NOT report empty (that was the bug)" box_empty "$SURF"
+checkn "nor report text"                              box_has_text "$SURF"
+
+# clear_input must refuse to call an unseen box clear, rather than returning success.
+CMUX_BIN="$FIX/fakecmux2.sh"; printf '%s\n' '#!/bin/sh' 'exit 0' > "$CMUX_BIN"; chmod +x "$CMUX_BIN"
+LOG="$FIX/clear.log"; : > "$LOG"
+checkn "clear_input fails when it cannot see the box" clear_input "$SURF"
+check  "and says so in the log"                       grep -q 'cannot see the input box' "$LOG"
+TALL_SCREEN="$(printf 'some output\n❯ \n')"
+check  "clear_input succeeds on a visibly empty box"  clear_input "$SURF"
+
+eval "$REAL_CMUXR3"; BOX_LINES=300
+
 echo
 echo "RESULT pass=$PASS fail=$FAIL"
 [[ $FAIL -eq 0 ]]

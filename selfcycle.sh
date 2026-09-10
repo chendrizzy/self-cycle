@@ -32,6 +32,7 @@ RESTART_TIMEOUT="${SELFCYCLE_RESTART_TIMEOUT:-240}"    # wait for a respawned se
 MOVED_TIMEOUT="${SELFCYCLE_MOVED_TIMEOUT:-180}"        # wait for the session to actually start working
 DEADLINE_SECS="${SELFCYCLE_DEADLINE_SECS:-1800}"       # absolute cap; watchdog always exits by this
 ARM_DELAY="${SELFCYCLE_ARM_DELAY:-8}"                  # let the caller finish its turn first
+BOX_LINES="${SELFCYCLE_BOX_LINES:-300}"                # read-screen depth; the box grows with its text
 BOX_WAIT_SECS="${SELFCYCLE_BOX_WAIT_SECS:-420}"   # wait for a respawned pane to render its input box
 SEND_CHUNK="${SELFCYCLE_SEND_CHUNK:-350}"          # max chars per cmux send; see send_chunked()
 POLL="${SELFCYCLE_POLL:-3}"
@@ -285,16 +286,17 @@ surface_pid() {
 clear_input() {
   local surf="$1" round cur n i
   # One pass is not enough: the screen lags the keystrokes, and a multi-line box only exposes its
-  # last line at a time. Clear, re-read, repeat until the box is verifiably empty. Leftover text
+  # marker line at a time. Clear, re-read, repeat until the box is verifiably empty. Leftover text
   # would otherwise prefix the next command and silently corrupt it.
   for round in 1 2 3 4 5 6; do
-    cur="$(input_line "$surf")"
+    box_visible "$surf" || { log "WARN clear_input cannot see the input box; refusing to report it clear"; return 1; }
+    cur="$(box_state "$surf")"
     [[ -z "$cur" ]] && return 0
     n=$(( ${#cur} + 40 )); (( n > 600 )) && n=600
     for (( i = 0; i < n; i++ )); do "$CMUX_BIN" send-key --surface "$surf" backspace >/dev/null 2>&1; done
     sleep 1
   done
-  [[ -z "$(input_line "$surf")" ]]
+  box_empty "$surf"
 }
 
 # Collapse a prompt to ONE line before sending it.
@@ -312,10 +314,28 @@ flatten_prompt() {
 }
 
 # Current contents of the input line (empty string when the box is empty).
-input_line() {
-  cmuxr read-screen --surface "$1" --lines 30 2>/dev/null \
-    | grep -E '^❯' | tail -1 | sed 's/^❯[[:space:]]*//; s/[[:space:]]*$//'
+# One read of the box, answering BOTH questions a caller needs: can I see the box at all, and what
+# is on its marker line. Those collapsed into the empty string before, and they need opposite
+# responses - "wait" versus "the box is ready and clear".
+#
+# MEASURED: a 4403-char continuation prompt rendered a box 32 lines tall, which pushed the marker
+# clean out of the old 30-line read window. grep found nothing, input_line returned "", and submit()
+# reported "typed text never appeared in the input box" for a prompt sitting right there in the box -
+# then returned BEFORE pressing Enter, which is exactly how prompts ended up hanging unsent. The same
+# blindness made wait_for_input_box declare "no input box after 420s" for a box that existed all
+# along. read-screen returns min(requested, available), so asking for more lines costs nothing.
+box_state() {                             # prints the marker line's text; rc 0 = visible, 1 = not
+  local raw
+  raw="$( ( set +o pipefail
+    cmuxr read-screen --surface "$1" --lines "$BOX_LINES" 2>/dev/null | grep -E '^❯' | tail -1 ) )"
+  [[ -z "$raw" ]] && return 1
+  printf '%s' "$raw" | sed 's/^❯[[:space:]]*//; s/[[:space:]]*$//'
+  return 0
 }
+input_line()   { box_state "$1"; }        # text only; callers that ignore rc want this
+box_visible()  { box_state "$1" >/dev/null 2>&1; }
+box_empty()    { local c rc; c="$(box_state "$1")"; rc=$?; (( rc == 0 )) && [[ -z "$c" ]]; }
+box_has_text() { local c rc; c="$(box_state "$1")"; rc=$?; (( rc == 0 )) && [[ -n "$c" ]]; }
 
 # What the pane actually shows, as ONE short log-safe line.
 #
@@ -335,10 +355,7 @@ screen_excerpt() {
 # input_line() returns the empty string for two completely different situations: an empty box, and
 # no box at all. Anchoring on '^❯' with no leading whitespace keeps this specific to the input
 # line -- a dialog's selected option is also marked with ❯, but indented.
-input_box_ready() {
-  ( set +o pipefail
-    cmuxr read-screen --surface "$1" --lines 30 2>/dev/null | grep -qE '^❯' )
-}
+input_box_ready() { box_visible "$1"; }
 
 # Wait for that box to exist. Waiting is NOT an injection attempt.
 #
@@ -409,25 +426,28 @@ send_chunked() {
 submit() {
   local surf="$1" raw="$2" text
   text="$(flatten_prompt "$raw")"   # newlines would self-submit line by line
-  local probe attempt line
-  # a distinctive prefix of our own text, so we never act on something the user typed
-  probe="$(printf '%s' "$text" | cut -c1-24)"
+  local attempt
 
   # Never type into a pane with no input box: that is "not ready", not "not accepting input".
   # rc 2 tells submit_until_seen this is terminal, not worth another attempt.
   wait_for_input_box "$surf" || return 2
 
-  clear_input "$surf"
+  # Typing on top of leftover text corrupts the payload, so refuse rather than guess.
+  if ! clear_input "$surf"; then
+    log "WARN could not clear the box before typing; marker line held [$(box_state "$surf")]; screen was: $(screen_excerpt "$surf" 4)"
+    return 1
+  fi
   send_chunked "$surf" "$text" || return 1
 
-  # Wait for the paste to actually land. Scale with length: a long prompt streams in.
+  # Verify by TRANSITION. Matching a 24-char probe against the marker line cannot work for a long
+  # prompt: the box scrolls, so its marker line shows a MIDDLE portion and the opening characters
+  # are often not on screen at all. Emptiness survives scrolling; substring matching does not.
   local settle=$(( ${#text} / 400 + 1 )); (( settle > 6 )) && settle=6
   for attempt in 1 2 3 4 5 6; do
     sleep "$settle"
-    line="$(input_line "$surf")"
-    case "$line" in *"$probe"*) break ;; esac
+    box_has_text "$surf" && break
     (( attempt == 6 )) && {
-      log "WARN typed text never appeared in the input box; box held [$line]; screen was: $(screen_excerpt "$surf")"
+      log "WARN box still empty after typing ${#text} chars; screen was: $(screen_excerpt "$surf" 4)"
       return 1
     }
   done
@@ -437,13 +457,10 @@ submit() {
   for attempt in 1 2 3 4 5; do
     cmuxr send-key --surface "$surf" enter >/dev/null 2>&1 || return 1
     sleep 2
-    line="$(input_line "$surf")"
-    case "$line" in
-      *"$probe"*) log "WARN Enter did not register (attempt $attempt/5); text still in the box, re-pressing" ;;
-      *) return 0 ;;   # box no longer holds our text: submitted
-    esac
+    box_empty "$surf" && return 0
+    log "WARN Enter did not clear the box (attempt $attempt/5); text still in it, re-pressing"
   done
-  log "WARN box still holds our text after 5 Enter presses; screen was: $(screen_excerpt "$surf")"
+  log "WARN box still holds text after 5 Enter presses; marker line held [$(box_state "$surf")]; screen was: $(screen_excerpt "$surf" 4)"
   return 1
 }
 

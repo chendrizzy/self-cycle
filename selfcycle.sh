@@ -272,6 +272,19 @@ input_line() {
     | grep -E '^❯' | tail -1 | sed 's/^❯[[:space:]]*//; s/[[:space:]]*$//'
 }
 
+# What the pane actually shows, as ONE short log-safe line.
+#
+# This exists because of a failure we can no longer diagnose. A refresh logged "typed text never
+# appeared in the input box" eight times over four minutes and delivered nothing -- but it recorded
+# only its VERDICT, never its OBSERVATION. Whether the pane was mid-restore, showing a dialog, on a
+# rate-limit screen, or already dead is now unrecoverable, and those causes call for opposite fixes.
+# A failure the log cannot explain is a defect in its own right, so every give-up path now says what
+# it saw. Cheap: one read-screen we were about to do anyway, trimmed to a single line.
+screen_excerpt() {
+  cmuxr read-screen --surface "$1" --lines "${2:-8}" 2>&1 \
+    | tr -d '\r' | tr '\n' '|' | tr -s ' |' ' |' | cut -c1-320
+}
+
 # Does the pane render an input box AT ALL?
 #
 # input_line() returns the empty string for two completely different situations: an empty box, and
@@ -302,7 +315,7 @@ wait_for_input_box() {
     (( round % 10 == 0 )) && handle_dialogs "$surf"
     sleep "$POLL"; waited=$(( waited + POLL )); round=$(( round + 1 ))
   done
-  log "WARN no input box after ${waited}s; this pane is not accepting input"
+  log "WARN no input box after ${waited}s; screen was: $(screen_excerpt "$surf")"
   return 1
 }
 
@@ -338,7 +351,10 @@ submit() {
     sleep "$settle"
     line="$(input_line "$surf")"
     case "$line" in *"$probe"*) break ;; esac
-    (( attempt == 6 )) && { log "WARN typed text never appeared in the input box; pane not accepting input"; return 1; }
+    (( attempt == 6 )) && {
+      log "WARN typed text never appeared in the input box; box held [$line]; screen was: $(screen_excerpt "$surf")"
+      return 1
+    }
   done
 
   # Press Enter until the box empties. Re-pressing is safe: if the first Enter did land, the box is
@@ -352,7 +368,7 @@ submit() {
       *) return 0 ;;   # box no longer holds our text: submitted
     esac
   done
-  log "WARN box still holds our text after 5 Enter presses"
+  log "WARN box still holds our text after 5 Enter presses; screen was: $(screen_excerpt "$surf")"
   return 1
 }
 

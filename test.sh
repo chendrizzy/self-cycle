@@ -150,6 +150,19 @@ check  "submit types nothing into a box-less pane"       test "$SENT" -eq 0
 check  "the log says 'no input box', not 'not accepting input'" grep -q 'no input box' "$LOG"
 checkn "the misleading old message is not logged"        grep -q 'never appeared in the input box' "$LOG"
 
+# A give-up path must record WHAT IT SAW, not just its verdict. One real four-minute failure is
+# permanently undiagnosable because it logged only the verdict, and the candidate causes (mid-restore
+# vs dialog vs dead pane) call for opposite fixes.
+check  "the give-up log carries the screen it saw"       grep -q 'screen was:' "$LOG"
+FAKE_SCREEN="$(printf 'line A\n\nline B   with   spaces\nline C')"
+EX="$(screen_excerpt "$SURF")"
+echo "  excerpt -> [$EX]"
+check  "screen_excerpt is one line"                      test "$(nl_count "$EX")" -eq 0
+case "$EX" in (*"line A"*) ok "screen_excerpt keeps what was on screen";; (*) bad "screen_excerpt keeps what was on screen";; esac
+FAKE_SCREEN="$(awk 'BEGIN{while(i++<900)printf "x"}')"
+BIG="$(screen_excerpt "$SURF")"
+check  "screen_excerpt is truncated, not unbounded"      test "${#BIG}" -le 320
+
 echo
 echo "RESULT pass=$PASS fail=$FAIL"
 [[ $FAIL -eq 0 ]]

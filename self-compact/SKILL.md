@@ -22,7 +22,7 @@ concrete step, and anything already finished that must not be redone. A vague pr
 reason a resumed session dithers. Example:
 
 ```bash
-~/.claude/skills/self-cycle/selfcycle.sh compact "Continue the payments-service retry refactor. The dev DB is already bootstrapped and all 18 migrations are applied - do not re-run them. Next step: stage the SECURITY schema change (Order.customerId) separately from the new authz test, then commit each. Do not ask the user what to do next."
+~/.claude/skills/self-cycle/selfcycle.sh compact "Continue the payments-service retry refactor. The test fixtures are already seeded and all 12 migrations are applied - do not re-run them. Next step: extract the backoff helper out of worker.ts into lib/retry.ts, then update its three call sites. Do not ask the user what to do next."
 ```
 
 **Then end your turn immediately.** Say one sentence telling the user you armed it. Do not start new

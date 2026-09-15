@@ -1,0 +1,167 @@
+# self-cycle
+
+Two Claude Code skills that let a session **cycle itself** and keep working:
+
+- **`/self-compact`** — the session compacts its own context, then re-prompts itself so the work
+  continues instead of stalling.
+- **`/self-refresh`** — the session restarts its own pane (picking up a new Claude Code build, say),
+  resumes the same conversation, and re-prompts itself.
+
+Both are thin wrappers over one engine, `selfcycle.sh`. The engine arms a **detached watchdog** that
+outlives your turn, injects the keystrokes, and then *proves* the injection was consumed by reading
+the session's own transcript JSONL — rather than guessing from terminal chrome, which changes every
+release.
+
+## Requirements
+
+> **Short version: yes, cmux is required — for both skills, with no fallback.**
+> Everything below follows from that.
+
+This is not a "works better with cmux" situation. `selfcycle.sh` drives a Claude Code session by
+typing into its pane, and the only mechanism it has for that is the `cmux` CLI. There is no tmux,
+screen, AppleScript, iTerm, or WezTerm path anywhere in the code.
+
+| # | Requirement | Why, and what happens without it |
+|---|---|---|
+| 1 | **cmux**, installed and responsive | `resolve_cmux` tries `$SELFCYCLE_CMUX_BIN`, `PATH`, `/opt/homebrew/bin`, `/usr/local/bin`, and both `cmux.app` bundle paths, and accepts one only if `cmux ping` answers `PONG`. This is the **first** check when arming; failure aborts with `SELFCYCLE_ABORT no working cmux binary found`. (`selfcycle.sh:63-73`, `:861-864`) |
+| 2 | **macOS 14 or later** | Transitive: cmux is a macOS app (`brew info --cask cmux` → `Required: macOS >= 14`). The engine is also BSD-userland-shaped throughout — `stat -f`, `/bin/zsh`, Homebrew paths — with no `uname` guard. On a non-macOS host you hit requirement 1 first. |
+| 3 | **The session must be running inside a cmux pane** | The engine needs `CMUX_SURFACE_ID` (which cmux sets) to know which pane to type into. Unset → `SELFCYCLE_ABORT no CMUX_SURFACE_ID`. Override with `SELFCYCLE_SURFACE` if you know the id. (`selfcycle.sh:867-868`) |
+| 4 | **A terminal pane, not a native agent surface** | cmux also hosts non-terminal agent surfaces (`--type agent-session --renderer react`). Keystrokes cannot reach those, so the engine probes with `read-screen` and refuses up front. (`selfcycle.sh:870-876`) |
+| 5 | **cmux's Claude Code hook integration, enabled** | This is the requirement people miss. Installing the cmux *app* is not enough. The engine maps pane → session via `~/.cmuxterm/claude-hook-sessions.json`, which is written by cmux's Claude Code hook handler (`~/.cc-cmux/handler.cjs`, wired into a dozen-odd hook entries in `~/.claude/settings.json`). Nothing in this repo creates that file. Without it: `SELFCYCLE_ABORT cannot resolve session id`. Escape hatch: export `SELFCYCLE_SESSION_ID` yourself. (`selfcycle.sh:22`, `:131-136`, `:878-879`) |
+| 6 | **`node`** | Not used by this repo directly, but requirement 5's handler is a `.cjs` script — no node, no registry, and the engine cannot resolve a session. |
+| 7 | **Transcripts under `$HOME/.claude/projects`** | Hardcoded at `selfcycle.sh:23` and searched with `find "$PROJECTS" -maxdepth 2 -name "<sessionId>.jsonl"` (`:141`). **There is no env override** — unlike the surface and session id, this path cannot be redirected, so a relocated `CLAUDE_CONFIG_DIR` aborts at `:890` with `cannot locate transcript for session`. |
+| 8 | **`jq`** | Used on 23 lines (30 invocations) with no `command -v` check and no fallback — every transcript oracle and the state-file write go through it. A missing `jq` never names itself: arming dies as `SELFCYCLE_ABORT cannot resolve session id`, and a watchdog that loses `jq` logs `FAIL unknown mode`. Both blame the wrong thing. |
+| 9 | **`bash`** (a real bash, not `/bin/sh`) | `[[ ]]`, `<<<`, `BASH_SOURCE`. Deliberately written for **bash 3.2** — what macOS ships — so it avoids `${var^^}`, `mapfile`, and associative arrays. Newer bash is fine. |
+| 10 | **`pkill`, and `ps` supporting `-p` / `-o comm=` / `-o ppid=`** | `pkill` is what makes `abort` actually cancel: it kills the running watchdog rather than merely freeing the lock. Without it `abort` still prints `ABORTED`, and an armed refresh respawns your pane ~8s after it was *armed* regardless. `ps` backs the liveness checks. (`selfcycle.sh:1045`, `:238`, `:255-257`) |
+| 11 | **A writable `state/` directory** inside the install | The engine keeps locks, envelopes, prompt files, and its log there. If it is not writable, the failure surfaces as the **misleading** `SELFCYCLE_ABORT another self-cycle is already armed for this surface (0s ago)`. (`selfcycle.sh:21`, `:919-925`) |
+| 12 | **`cmux` and `jq` on the watchdog's PATH** | Non-obvious: the detached watchdog re-execs under `env -i` with a **hardcoded** `PATH` of `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$HOME/bin`. Your interactive PATH does not apply. A `cmux` or `jq` installed anywhere else is invisible to it. (`selfcycle.sh:955`, `:1085`) |
+
+### `/self-refresh` needs one thing more
+
+`/self-compact` works in any cmux-hosted Claude Code pane. **`/self-refresh` additionally requires
+the pane to have a cmux resume binding** — i.e. to have been launched *by* cmux as an agent session.
+Sessions started by typing `claude` into a shell inside a cmux pane do not have one.
+
+The engine checks and refuses, because respawning a pane with no tracked resume command drops it
+into a bare shell and **destroys the conversation** (`selfcycle.sh:911-916`). Check yours:
+
+```bash
+cmux surface resume show --surface "$CMUX_SURFACE_ID"
+```
+
+A resume command means you are good; `No resume binding` means `/self-refresh` will refuse.
+
+### cmux subcommands used
+
+`ping`, `send`, `send-key`, `read-screen`, `respawn-pane`, `surface resume show`, `top` (process
+inspection), and — for the failure alarm only — `notify` and `trigger-flash`. No version check or
+capability probe exists, so an older cmux fails at the call site rather than at arm time. Verified
+working against **cmux 0.64.23**.
+
+## Install
+
+```bash
+# 1. cmux (macOS 14+) and jq
+brew install --cask cmux
+brew install jq
+
+# 2. this repo, wherever you keep things
+git clone <this-repo> ~/src/self-cycle
+
+# 3. link it into Claude Code's skills directory
+ln -s ~/src/self-cycle              ~/.claude/skills/self-cycle
+ln -s ~/src/self-cycle/self-compact ~/.claude/skills/self-compact
+ln -s ~/src/self-cycle/self-refresh ~/.claude/skills/self-refresh
+```
+
+Then **enable cmux's Claude Code integration** (requirement 5) from cmux itself — this repo cannot
+do it for you. It is what installs `~/.cc-cmux/handler.cjs` and wires it into `~/.claude/settings.json`,
+which is what populates the session registry. You can tell it worked when
+`~/.cmuxterm/claude-hook-sessions.json` exists and grows as you open Claude Code panes.
+
+There is no install script. All three symlinks are needed: Claude Code discovers the two skills by
+their own directories, and both `SKILL.md` files invoke the engine at the hardcoded path
+`~/.claude/skills/self-cycle/selfcycle.sh`. The engine itself resolves its own directory, so the
+clone can live anywhere.
+
+**Verify the install** — from inside a cmux-hosted Claude Code pane:
+
+```bash
+cmux ping && command -v jq && test -f ~/.cmuxterm/claude-hook-sessions.json && echo OK
+bash ~/.claude/skills/self-cycle/test.sh   # then read the RESULT line
+```
+
+Note that `selfcycle.sh status` is *not* an install check — it only reports whether a cycle is
+currently armed, and prints a clean `IDLE` even with no cmux, no `jq`, and no registry.
+
+## Use
+
+From inside a Claude Code session, ask it to self-compact or self-refresh, or call the engine
+directly. The argument is the **continuation prompt** — what future-you wakes up to:
+
+```bash
+~/.claude/skills/self-cycle/selfcycle.sh compact "<continuation prompt>"
+~/.claude/skills/self-cycle/selfcycle.sh refresh "<continuation prompt>"
+```
+
+The prompt is not typed into the pane — it is written to a file, and only a short (~290 char)
+pointer is injected — so length and shape do not matter. (One fallback path types it directly: if
+the transcript vanishes mid-cycle, the engine submits the prompt blind rather than drop it,
+`selfcycle.sh:815-818`.) Be specific: name the task, the next step, and what is already done and
+must not be redone.
+
+```bash
+selfcycle.sh status   # is a cycle armed? recent log lines
+selfcycle.sh abort    # kill the watchdog and retire state (a real cancel)
+selfcycle.sh doctor   # finish a cycle whose watchdog died
+```
+
+Progress and outcomes land in `state/selfcycle.log`. Every line the **watchdog** writes is prefixed
+with the first 8 characters of the surface id; arm-time lines name the surface in full instead.
+Every cycle on the machine appends to that one file.
+
+`compact` refuses a session that **self-cycle itself** compacted in the last 5 minutes, since a
+second compaction cannot improve on the first and each arming costs another `/compact`. A `/compact`
+you typed by hand, or an automatic one, leaves no stamp and is not counted. Override with
+`SELFCYCLE_COMPACT_COOLDOWN=0`.
+
+## Tests
+
+```bash
+bash test.sh
+```
+
+**166 assertions, currently all passing** (`RESULT pass=166 fail=0`). The suite never injects
+keystrokes into your pane and never respawns it. It does create and then remove a throwaway envelope
+and lock under an obviously fake surface id in the live `state/` directory, and rewrites fixtures
+under the gitignored `state/testfix/`.
+
+**Caveat worth knowing:** `test.sh` exits **0** with `SKIP: not running inside a cmux pane` when
+`CMUX_SURFACE_ID` is unset. By exit code alone that is indistinguishable from a clean pass, so a CI
+runner or plain terminal will report success having run nothing. Read the `RESULT` line, not the
+exit status. (On a genuine failure it does exit non-zero.)
+
+Individual tests stub cmux with throwaway fake binaries, but the suite as a whole still requires a
+real cmux pane to start.
+
+## Design notes
+
+Two ideas carry the reliability, both learned the hard way:
+
+- **Never detect readiness from terminal chrome.** Footer text changes between Claude Code releases
+  and a missed match strands the session idle forever. The engine injects, then proves consumption
+  from the transcript. The one structural exception: it waits for the `❯` input line to *exist*
+  before typing (up to 7 minutes, `SELFCYCLE_BOX_WAIT_SECS`), because a pane with no input box
+  cannot be typed into at all.
+- **Verify in two independent layers.** Keystroke level (the payload must *start* the input box
+  after typing, and be gone after Enter) and transcript level (a `user` record carrying a unique
+  nonce, then an `assistant` turn positioned after it). Either alone has produced false successes in
+  practice — transcript-only once scored an operator's manual rescue as its own win.
+
+Both `SKILL.md` files carry the full rationale, including the specific incidents behind each rule.
+
+`archive/` holds four superseded copies of `selfcycle.sh` kept for provenance; nothing loads them.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

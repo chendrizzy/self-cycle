@@ -794,7 +794,7 @@ do_refresh() {
 # wrong in the dangerous direction whenever the pane gets smaller or the font gets bigger.
 #
 # So do not send a payload whose size can matter. The prompt is written to a FILE at arm time, and
-# what gets typed is a short fixed-shape pointer to it - about 200 characters, which fits a one- or
+# what gets typed is a short fixed-shape pointer to it - about 290 characters, which fits a one- or
 # two-line box on any pane anyone would actually use. The box therefore never grows, the marker is
 # always visible, and geometry stops being part of the contract. It also retires, for free, the paste
 # collapse over ~1.6 KB, the head+tail truncation that collapse caused, and the need to verify a long

@@ -160,8 +160,6 @@ Two ideas carry the reliability, both learned the hard way:
 
 Both `SKILL.md` files carry the full rationale, including the specific incidents behind each rule.
 
-`archive/` holds four superseded copies of `selfcycle.sh` kept for provenance; nothing loads them.
-
 ## License
 
 MIT — see [LICENSE](LICENSE).

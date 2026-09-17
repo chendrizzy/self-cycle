@@ -12,7 +12,7 @@ Two operations, one engine (`selfcycle.sh`):
 - **compact** — inject `/compact`, wait for a transcript outcome, re-prompt.
 - **refresh** — respawn the pane on its cmux resume binding, re-prompt the restored session.
 
-Claude Code also exposes these as `/self-compact` and `/self-refresh`. This skill is the installable package that includes the engine.
+Claude Code also exposes these as `/self-compact` and `/self-refresh`. This skill is the installable package that includes the engine. After `npx skills add`, run `install.sh` once so those slash names exist under `~/.claude/skills` (and under `~/.agents/skills` / `~/.cursor/skills` if those directories are already present). The installer is idempotent.
 
 ## Engine path
 

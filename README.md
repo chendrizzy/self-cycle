@@ -31,12 +31,12 @@ screen, AppleScript, iTerm, or WezTerm path anywhere in the code.
 | 4 | **A terminal pane, not a native agent surface** | cmux also hosts non-terminal agent surfaces (`--type agent-session --renderer react`). Keystrokes cannot reach those, so the engine probes with `read-screen` and refuses up front. (`cmd_arm`) |
 | 5 | **cmux's Claude Code hook integration, enabled** | This is the requirement people miss. Installing the cmux *app* is not enough. The engine maps pane → session via `~/.cmuxterm/claude-hook-sessions.json`, which is written by cmux's Claude Code hook handler (`~/.cc-cmux/handler.cjs`, wired into a dozen-odd hook entries in `~/.claude/settings.json`). Nothing in this repo creates that file. Without it: `SELFCYCLE_ABORT cannot resolve session id`. Escape hatch: export `SELFCYCLE_SESSION_ID` yourself. (`REGISTRY`, `resolve_session`) |
 | 6 | **`node`** | Not used by this repo directly, but requirement 5's handler is a `.cjs` script — no node, no registry, and the engine cannot resolve a session. |
-| 7 | **Transcripts under `$HOME/.claude/projects`** | Hardcoded as `PROJECTS` and searched with `find "$PROJECTS" -maxdepth 2 -name "<sessionId>.jsonl"` (`resolve_transcript`). **There is no env override** — unlike the surface and session id, this path cannot be redirected, so a relocated `CLAUDE_CONFIG_DIR` aborts with `cannot locate transcript for session`. |
-| 8 | **`jq`** | Every transcript oracle and the state-file write go through it, with no `command -v` check and no fallback. A missing `jq` never names itself: arming dies as `SELFCYCLE_ABORT cannot resolve session id`, and a watchdog that loses `jq` logs `FAIL unknown mode`. Both blame the wrong thing. |
+| 7 | **Transcripts under the Claude projects tree** | `SELFCYCLE_PROJECTS` if set, else `$CLAUDE_CONFIG_DIR/projects`, else `$HOME/.claude/projects`. Searched with `find "$PROJECTS" -maxdepth 2 -name "<sessionId>.jsonl"` (`resolve_transcript`). A relocated Claude config dir is honoured. The abort names the path it searched (`root_exists`, `project_dirs`, `transcripts`). |
+| 8 | **`jq`** | Every transcript oracle and the state-file write go through it. `need_jq` runs **before** session lookup on compact/refresh/watch/doctor. A missing `jq` aborts as `SELFCYCLE_ABORT jq not found on PATH` with an install hint — it does not blame the session registry. `status` and `abort` do not need it. |
 | 9 | **`bash`** (a real bash, not `/bin/sh`) | `[[ ]]`, `<<<`, `BASH_SOURCE`. Deliberately written for **bash 3.2** — what macOS ships — so it avoids `${var^^}`, `mapfile`, and associative arrays. Newer bash is fine. |
 | 10 | **`pkill`, and `ps` supporting `-p` / `-o comm=` / `-o ppid=`** | `pkill` is what makes `abort` actually cancel: it kills the running watchdog rather than merely freeing the lock. Without it `abort` still prints `ABORTED`, and an armed refresh respawns your pane ~8s after it was *armed* regardless. `ps` backs `pid_alive` / `own_claude_pid`. (`cmd_abort`) |
-| 11 | **A writable `state/` directory** inside the install | The engine keeps locks, envelopes, prompt files, and its log there. If it is not writable, the failure surfaces as the **misleading** `SELFCYCLE_ABORT another self-cycle is already armed for this surface (0s ago)`. (`cmd_arm`) |
-| 12 | **`cmux` and `jq` on the watchdog's PATH** | Non-obvious: the detached watchdog re-execs under `env -i` with a **hardcoded** `PATH` of `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$HOME/bin`. Your interactive PATH does not apply. A `cmux` or `jq` installed anywhere else is invisible to it. (`cmd_arm`, `cmd_doctor`) |
+| 11 | **A writable state directory** (`SELFCYCLE_STATE`, default `state/` next to the engine) | Locks, envelopes, prompt files, and the log live there. If it cannot be created or is not writable: `SELFCYCLE_ABORT cannot write state directory`. If a lock mkdir fails and no lock dir is present: `cannot create lock ... state directory is not writable`, not a collision. A real in-window lock still reports `another self-cycle is already armed for this surface`. (`ensure_state`, `take_lock`, `cmd_arm`) |
+| 12 | **`cmux` and `jq` on the watchdog's PATH** | Non-obvious: the detached watchdog re-execs under `env -i` with a **hardcoded** `PATH` of `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$HOME/bin`. Your interactive PATH does not apply. A `cmux` or `jq` installed anywhere else is invisible to it. The child **does** inherit `SELFCYCLE_STATE` and `SELFCYCLE_PROJECTS` (the resolved paths), so a relocated config dir still works after detach. (`spawn_watchdog`, `cmd_arm`, `cmd_doctor`) |
 
 ### `/self-refresh` needs one thing more
 
@@ -67,24 +67,27 @@ working against **cmux 0.64.23**.
 brew install --cask cmux
 brew install jq
 
-# 2a. Agent Skills (includes the engine)
+# 2a. Agent Skills (engine + wrappers in one package)
 npx skills add chendrizzy/self-cycle
 
-# 2b. Or clone for Claude Code slash skills
+# 2b. Slash skills for Claude Code (/self-cycle, /self-compact, /self-refresh)
+bash "${SELFCYCLE_HOME:-$HOME/.agents/skills/self-cycle}/install.sh"
+
+# 2c. Or clone, then the same installer
 git clone https://github.com/chendrizzy/self-cycle.git ~/src/self-cycle
-ln -s ~/src/self-cycle              ~/.claude/skills/self-cycle
-ln -s ~/src/self-cycle/self-compact ~/.claude/skills/self-compact
-ln -s ~/src/self-cycle/self-refresh ~/.claude/skills/self-refresh
+bash ~/src/self-cycle/install.sh
 ```
+
+`install.sh` is idempotent. It always links the three names under `~/.claude/skills`. If `~/.agents/skills` or `~/.cursor/skills` already exists, it links there too. A correct link is left alone; an npx dump of this package is reused as the wrapper target so that root stays one version; a foreign file is not overwritten.
 
 Then **enable cmux's Claude Code integration** (requirement 5) from cmux itself — this repo cannot
 do it for you. It is what installs `~/.cc-cmux/handler.cjs` and wires it into `~/.claude/settings.json`,
 which is what populates the session registry. You can tell it worked when
 `~/.cmuxterm/claude-hook-sessions.json` exists and grows as you open Claude Code panes.
 
-`npx skills add` installs the repo as the `self-cycle` skill (engine included). The two extra
-symlinks in 2b are what make `/self-compact` and `/self-refresh` show up in Claude Code; both
-`SKILL.md` files invoke the engine at `~/.claude/skills/self-cycle/selfcycle.sh`, falling back to
+`npx skills add` installs the repo as the `self-cycle` skill (engine included). `install.sh` is what
+makes `/self-compact` and `/self-refresh` show up in Claude Code. Both `SKILL.md` files invoke the
+engine at `~/.claude/skills/self-cycle/selfcycle.sh`, falling back to
 `~/.agents/skills/self-cycle/selfcycle.sh`. Override with `SELFCYCLE_HOME`. The engine itself
 resolves its own directory, so the clone can live anywhere.
 
@@ -140,12 +143,12 @@ keystrokes into your pane and never respawns it. It does create and then remove 
 and lock under an obviously fake surface id in the live `state/` directory, and rewrites fixtures
 under the gitignored `state/testfix/`. Runtime files (`state/`, editor junk, logs) are gitignored.
 
-**Caveat worth knowing:** `test.sh` exits **0** with `SKIP: not running inside a cmux pane` when
-`CMUX_SURFACE_ID` is unset. By exit code alone that is indistinguishable from a clean pass, so a CI
-runner or plain terminal will report success having run nothing. Read the `RESULT` line, not the
-exit status. (On a genuine failure it does exit non-zero.)
+Source-level checks (missing `jq`, `CLAUDE_CONFIG_DIR` / `SELFCYCLE_PROJECTS`, unwritable `state/`,
+`install.sh` under a fake `HOME`) **always run** and the suite **always prints `RESULT`**. Checks
+that need a live cmux pane and a real session are skipped when `CMUX_SURFACE_ID` is unset; that skip
+is not a silent pass of the whole file.
 
-Individual tests stub cmux with throwaway fake binaries, but the suite as a whole still requires a
+Individual tests stub cmux with throwaway fake binaries, but the live-pane section still requires a
 real cmux pane to start.
 
 ## Design notes

@@ -18,9 +18,10 @@ set -uo pipefail
 
 SELF="${BASH_SOURCE[0]}"
 DIR="$(cd "$(dirname "$SELF")" && pwd)"
-STATE="$DIR/state"
+STATE="${SELFCYCLE_STATE:-$DIR/state}"
 REGISTRY="$HOME/.cmuxterm/claude-hook-sessions.json"
-PROJECTS="$HOME/.claude/projects"
+# Claude Code relocates its tree with CLAUDE_CONFIG_DIR; an explicit override wins.
+PROJECTS="${SELFCYCLE_PROJECTS:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects}"
 
 # ---- tunables (env-overridable) ---------------------------------------------------------------
 PROCESS_WAIT_SECS="${SELFCYCLE_PROCESS_WAIT_SECS:-600}"  # wait for a PROVEN-submitted message to run
@@ -54,6 +55,38 @@ LOG="${SELFCYCLE_LOG:-$STATE/selfcycle.log}"
 # reconstructing it. Set once the surface is known; empty (and so absent) before that.
 LOG_TAG=""
 log() { mkdir -p "$STATE"; printf '%s %s%s\n' "$(stamp)" "${LOG_TAG:+[$LOG_TAG] }" "$*" >> "$LOG"; printf '%s\n' "$*" >&2; }
+
+need_jq() {
+  command -v jq >/dev/null 2>&1 && return 0
+  echo "SELFCYCLE_ABORT jq not found on PATH — every transcript check goes through it. Install with: brew install jq" >&2
+  return 1
+}
+
+ensure_state() {
+  mkdir -p "$STATE" 2>/dev/null
+  if [[ ! -d "$STATE" || ! -w "$STATE" ]]; then
+    echo "SELFCYCLE_ABORT cannot write state directory $STATE" >&2
+    return 1
+  fi
+}
+
+# mkdir lock dir. A failed mkdir with no lock present is a write failure, not a collision —
+# that used to print "already armed (0s ago)" because stat on a missing path fell back to now.
+take_lock() {
+  local lock="$1"
+  if mkdir "$lock" 2>/dev/null; then return 0; fi
+  if [[ ! -d "$lock" ]]; then
+    echo "SELFCYCLE_ABORT cannot create lock $lock — state directory is not writable" >&2
+    return 1
+  fi
+  local age; age=$(( $(now) - $(stat -f %m "$lock" 2>/dev/null || now) ))
+  if (( age < DEADLINE_SECS )); then
+    echo "SELFCYCLE_ABORT another self-cycle is already armed for this surface (${age}s ago)" >&2
+    return 1
+  fi
+  rmdir "$lock" 2>/dev/null
+  mkdir "$lock" 2>/dev/null || { echo "SELFCYCLE_ABORT lock contention" >&2; return 1; }
+}
 
 # Locate a WORKING cmux binary. Hardcoding a PATH is what broke this: the detached watchdog runs
 # under `env -i`, so it loses the environment that made `cmux` resolvable for its parent, and the
@@ -136,7 +169,7 @@ resolve_session() {                       # resolve_session <surface> -> session
 }
 
 resolve_transcript() {                    # resolve_transcript <session id> -> path
-  # Find by exact filename anywhere under ~/.claude/projects: independent of the session's cwd,
+  # Find by exact filename anywhere under $PROJECTS: independent of the session's cwd,
   # which we cannot assume matches the watchdog's cwd.
   find "$PROJECTS" -maxdepth 2 -name "$1.jsonl" -type f 2>/dev/null | head -1
 }
@@ -852,10 +885,27 @@ finish() {
   return 1
 }
 
+# Detach a watchdog under a stripped environment so it outlives this session.
+# Pass the already-resolved state and projects paths: env -i drops CLAUDE_CONFIG_DIR
+# and SELFCYCLE_STATE, and the child would otherwise look in $HOME/.claude/projects
+# and $DIR/state — the same class of wrong-path abort those overrides exist to prevent.
+spawn_watchdog() {
+  local envfile="$1"
+  ( nohup env -i HOME="$HOME" PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$HOME/bin" \
+      SELFCYCLE_CMUX_BIN="$CMUX_BIN" \
+      SELFCYCLE_ENV="$envfile" SELFCYCLE_LOG="$LOG" \
+      SELFCYCLE_STATE="$STATE" \
+      SELFCYCLE_PROJECTS="$PROJECTS" \
+      bash "$SELF" watch "$envfile" >/dev/null 2>&1 & ) &
+}
+
 # ---- subcommands -------------------------------------------------------------------------------
 cmd_arm() {
   local mode="$1"; shift
   local prompt="${1:-$DEFAULT_PROMPT}"
+  # jq before session lookup: without it, resolve_session is empty and we used to abort as
+  # "cannot resolve session id" — blaming the registry for a missing binary.
+  need_jq || return 1
   # Resolve cmux BEFORE anything else. Arming a watchdog that cannot reach cmux is strictly worse
   # than refusing: the session would end its turn expecting a continuation that can never arrive.
   local bin; bin="$(resolve_cmux)" || {
@@ -916,16 +966,9 @@ cmd_arm() {
     fi
   fi
 
-  mkdir -p "$STATE"
+  ensure_state || return 1
   local lock="$STATE/$surf.lock"
-  if ! mkdir "$lock" 2>/dev/null; then
-    local age; age=$(( $(now) - $(stat -f %m "$lock" 2>/dev/null || now) ))
-    if (( age < DEADLINE_SECS )); then
-      echo "SELFCYCLE_ABORT another self-cycle is already armed for this surface (${age}s ago)" >&2
-      return 1
-    fi
-    rmdir "$lock" 2>/dev/null; mkdir "$lock" 2>/dev/null || { echo "SELFCYCLE_ABORT lock contention" >&2; return 1; }
-  fi
+  take_lock "$lock" || return 1
 
   # bash 3.2 (what macOS ships at /bin/bash, and what the detached watchdog runs) has no ${var^^}
   # If arm dies after taking the lock but before the watchdog is running, the lock must not leak —
@@ -952,10 +995,7 @@ cmd_arm() {
 
   # Detach so the watchdog outlives this session. VERIFIED: a double-forked nohup child reparented to
   # launchd, with no CMUX_* env at all, still reaches the cmux socket.
-  ( nohup env -i HOME="$HOME" PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$HOME/bin" \
-      SELFCYCLE_CMUX_BIN="$CMUX_BIN" \
-      SELFCYCLE_ENV="$env" SELFCYCLE_LOG="$LOG" \
-      bash "$SELF" watch "$env" >/dev/null 2>&1 & ) &
+  spawn_watchdog "$env"
 
   trap - EXIT   # watchdog now owns the lock and releases it in cmd_watch's own trap
   log "ARMED mode=$mode surface=$surf session=$sid offset=$off nonce=$nonce"
@@ -1082,9 +1122,7 @@ cmd_doctor() {
     else
       echo "ORPHANED $surf: armed ${age}s ago, continuation NOT delivered — re-arming watchdog"
       found=1
-      ( nohup env -i HOME="$HOME" PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$HOME/bin" \
-      SELFCYCLE_CMUX_BIN="$CMUX_BIN" \
-          bash "$SELF" watch "$env" >/dev/null 2>&1 & ) &
+      spawn_watchdog "$env"
     fi
   done
   (( found == 0 )) && echo "no orphaned self-cycles"
@@ -1094,11 +1132,11 @@ cmd_doctor() {
 if [[ "${BASH_SOURCE[0]}" != "${0}" ]]; then return 0 2>/dev/null || true; fi
 
 case "${1:-}" in
-  compact) shift; cmd_arm compact "$@" ;;
-  refresh) shift; cmd_arm refresh "$@" ;;
-  watch)   shift; cmd_watch "$@" ;;
+  compact) need_jq || exit 1; shift; cmd_arm compact "$@" ;;
+  refresh) need_jq || exit 1; shift; cmd_arm refresh "$@" ;;
+  watch)   need_jq || exit 1; shift; cmd_watch "$@" ;;
   status)  cmd_status ;;
   abort)   cmd_abort ;;
-  doctor)  cmd_doctor ;;
+  doctor)  need_jq || exit 1; cmd_doctor ;;
   *) echo "usage: selfcycle.sh {compact|refresh} [continuation-prompt] | status | abort | doctor" >&2; exit 2 ;;
 esac

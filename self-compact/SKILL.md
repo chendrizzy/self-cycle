@@ -37,7 +37,7 @@ work: anything you do after this races the compaction.
   Do not re-run the command, do not try a different spelling, and do not reach for `cmux` yourself:
   every successful arming types another `/compact`, so a retry loop is how a pane ends up being
   compacted over and over. Do not claim the session will compact. Common reasons: not running in a cmux pane, no working `cmux` binary,
-  a cycle already armed for this surface, or the surface is a native (non-terminal) agent surface
+  `jq` missing from PATH, an unwritable state directory, a cycle already armed for this surface, or the surface is a native (non-terminal) agent surface
   where keystroke injection is impossible.
 
 Nothing is refused for being too long. **The prompt is never typed.** It is written to a file at

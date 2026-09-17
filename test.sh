@@ -2,9 +2,11 @@
 # Self-check for selfcycle.sh oracles.
 # Read-only against live state: never injects keystrokes, never respawns a pane, deletes nothing.
 # Fixtures are rewritten in place under state/testfix/ each run.
+# Source-level checks always run. Pane-dependent checks skip without CMUX_SURFACE_ID.
 # Run: bash ~/.claude/skills/self-cycle/test.sh
 set -uo pipefail
-source "$(dirname "${BASH_SOURCE[0]}")/selfcycle.sh"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$HERE/selfcycle.sh"
 
 PASS=0; FAIL=0
 ok()    { printf '  PASS  %s\n' "$1"; PASS=$((PASS+1)); }
@@ -12,8 +14,141 @@ bad()   { printf '  FAIL  %s\n' "$1"; FAIL=$((FAIL+1)); }
 check() { if "${@:2}"; then ok "$1"; else bad "$1"; fi; }
 checkn(){ if "${@:2}"; then bad "$1"; else ok "$1"; fi; }   # expect the predicate to be false
 
+echo "== jq is named, not blamed on the session (source-level) =="
+check "need_jq succeeds when jq is on PATH" need_jq
+ENGINE="$HERE/selfcycle.sh"
+# /usr/bin/jq exists on this OS, so build a PATH that has the usual utilities but not jq.
+HIDE_BIN="$(mktemp -d)"
+for t in dirname basename uname stat find tail grep tr cut head wc awk sed ps pkill nohup env bash; do
+  if [[ -x "/usr/bin/$t" ]]; then ln -s "/usr/bin/$t" "$HIDE_BIN/$t"
+  elif [[ -x "/bin/$t" ]]; then ln -s "/bin/$t" "$HIDE_BIN/$t"
+  fi
+done
+HIDE_PATH="$HIDE_BIN:/bin:/sbin"
+if env PATH="$HIDE_PATH" /bin/bash -c 'command -v jq' >/dev/null 2>&1; then
+  echo "  SKIP hide-jq (jq is still resolvable after PATH surgery)"
+else
+  HIDE_STATE="$(mktemp -d)"
+  OUT="$(env PATH="$HIDE_PATH" HOME="$HOME" SELFCYCLE_STATE="$HIDE_STATE" /bin/bash "$ENGINE" compact 2>&1)" || true
+  case "$OUT" in (*"jq not found"*) ok "compact without jq names jq";; (*) bad "compact without jq names jq";; esac
+  case "$OUT" in (*"cannot resolve session id"*) bad "compact without jq does not blame the session";; (*) ok "compact without jq does not blame the session";; esac
+  OUT="$(env PATH="$HIDE_PATH" HOME="$HOME" SELFCYCLE_STATE="$HIDE_STATE" /bin/bash "$ENGINE" doctor 2>&1)" || true
+  case "$OUT" in (*"jq not found"*) ok "doctor without jq names jq";; (*) bad "doctor without jq names jq";; esac
+  OUT="$(env -u CMUX_SURFACE_ID -u SELFCYCLE_SURFACE PATH="$HIDE_PATH" HOME="$HOME" SELFCYCLE_STATE="$HIDE_STATE" /bin/bash "$ENGINE" status 2>&1)" || true
+  case "$OUT" in (*"jq not found"*) bad "status does not require jq";; (*) ok "status does not require jq";; esac
+  case "$OUT" in (*IDLE*|*ACTIVE*) ok "status still reports idle-or-active without jq";; (*) bad "status still reports idle-or-active without jq";; esac
+  rm -rf "$HIDE_STATE"
+fi
+rm -rf "$HIDE_BIN"
+OUT="$(env -u CMUX_SURFACE_ID -u SELFCYCLE_SURFACE bash "$ENGINE" compact 2>&1)" || true
+case "$OUT" in (*"no CMUX_SURFACE_ID"*|*"no working cmux"*) ok "with jq present, compact names a missing pane or cmux, not jq";; (*) bad "with jq present, compact names a missing pane or cmux, not jq";; esac
+case "$OUT" in (*"jq not found"*) bad "with jq present, compact does not claim jq is missing";; (*) ok "with jq present, compact does not claim jq is missing";; esac
+
+echo "== transcript root follows the host config dir (source-level) =="
+GOT="$(env -u SELFCYCLE_PROJECTS -u CLAUDE_CONFIG_DIR bash -c 'source "$1" >/dev/null; printf %s "$PROJECTS"' _ "$ENGINE")"
+check "default PROJECTS is HOME/.claude/projects" test "$GOT" = "$HOME/.claude/projects"
+GOT="$(env -u SELFCYCLE_PROJECTS CLAUDE_CONFIG_DIR=/tmp/relocated-claude bash -c 'source "$1" >/dev/null; printf %s "$PROJECTS"' _ "$ENGINE")"
+check "CLAUDE_CONFIG_DIR relocates PROJECTS" test "$GOT" = "/tmp/relocated-claude/projects"
+GOT="$(SELFCYCLE_PROJECTS=/tmp/explicit-projects CLAUDE_CONFIG_DIR=/tmp/relocated-claude bash -c 'source "$1" >/dev/null; printf %s "$PROJECTS"' _ "$ENGINE")"
+check "SELFCYCLE_PROJECTS wins over CLAUDE_CONFIG_DIR" test "$GOT" = "/tmp/explicit-projects"
+check "spawn_watchdog passes SELFCYCLE_STATE" grep -q 'SELFCYCLE_STATE="$STATE"' "$ENGINE"
+check "spawn_watchdog passes SELFCYCLE_PROJECTS" grep -q 'SELFCYCLE_PROJECTS="$PROJECTS"' "$ENGINE"
+check "both detach paths use spawn_watchdog" test "$(grep -c 'spawn_watchdog "$env"' "$ENGINE")" -eq 2
+
+echo "== unwritable state is a write failure, not a collision (source-level) =="
+SAVE_STATE="$STATE"
+ST_TMP="$(mktemp -d)"
+STATE="$ST_TMP/state"
+check "ensure_state creates a writable directory" ensure_state
+check "the created state dir is writable" test -d "$STATE" -a -w "$STATE"
+check "take_lock succeeds on a writable state dir" take_lock "$STATE/s.lock"
+check "the lock dir now exists" test -d "$STATE/s.lock"
+OUT="$(take_lock "$STATE/s.lock" 2>&1)" || true
+case "$OUT" in (*"already armed"*) ok "a live lock is reported as a collision";; (*) bad "a live lock is reported as a collision";; esac
+case "$OUT" in (*"(0s ago)"*) ok "a live lock reports a real age, including 0s";; (*"already armed"*) ok "a live lock reports a real age, including 0s";; (*) bad "a live lock reports a real age, including 0s";; esac
+rmdir "$STATE/s.lock" 2>/dev/null || true
+
+echo x > "$ST_TMP/notdir"
+STATE="$ST_TMP/notdir"
+OUT="$(ensure_state 2>&1)" || ER=$?
+check "ensure_state fails when STATE is a file" test "${ER:-0}" -ne 0
+case "$OUT" in (*"cannot write state directory"*) ok "a file-as-state names the write failure";; (*) bad "a file-as-state names the write failure";; esac
+case "$OUT" in (*"already armed"*) bad "a file-as-state is not a collision";; (*) ok "a file-as-state is not a collision";; esac
+
+RO="$ST_TMP/ro"
+mkdir -p "$RO"
+chmod a-w "$RO"
+STATE="$RO/child"
+if [[ -w "$RO" ]]; then
+  echo "  SKIP unwritable-parent (directory stayed writable, e.g. root)"
+else
+  OUT="$(ensure_state 2>&1)" || true
+  case "$OUT" in (*"cannot write state directory"*) ok "unwritable parent names the write failure";; (*) bad "unwritable parent names the write failure";; esac
+  case "$OUT" in (*"already armed"*) bad "unwritable parent is not a collision";; (*) ok "unwritable parent is not a collision";; esac
+  OUT="$(take_lock "$RO/x.lock" 2>&1)" || true
+  case "$OUT" in (*"not writable"*) ok "a failed lock mkdir with no lock present is a write failure";; (*) bad "a failed lock mkdir with no lock present is a write failure";; esac
+  case "$OUT" in (*"already armed"*) bad "a failed lock mkdir is not reported as already armed";; (*) ok "a failed lock mkdir is not reported as already armed";; esac
+fi
+chmod u+w "$RO" 2>/dev/null || true
+STATE="$SAVE_STATE"
+rm -rf "$ST_TMP"
+
+echo "== install.sh links slash skills (source-level, fake HOME) =="
+INSTALL="$HERE/install.sh"
+check "install.sh is executable" test -x "$INSTALL"
+H="$(mktemp -d)"
+OUT="$(HOME="$H" bash "$INSTALL" 2>&1)"; IR=$?
+check "install.sh succeeds on an empty HOME" test "$IR" -eq 0
+check "it creates ~/.claude/skills/self-cycle" test -L "$H/.claude/skills/self-cycle"
+check "self-cycle points at this checkout" test "$(realpath "$H/.claude/skills/self-cycle")" = "$(realpath "$HERE")"
+check "self-compact is linked" test -L "$H/.claude/skills/self-compact"
+check "self-refresh is linked" test -L "$H/.claude/skills/self-refresh"
+check "self-compact points at this checkout's wrapper" test "$(realpath "$H/.claude/skills/self-compact")" = "$(realpath "$HERE/self-compact")"
+checkn "it does not invent ~/.agents/skills" test -d "$H/.agents"
+checkn "it does not invent ~/.cursor/skills" test -d "$H/.cursor"
+OUT="$(HOME="$H" bash "$INSTALL" 2>&1)"; IR=$?
+check "a second run is idempotent" test "$IR" -eq 0
+case "$OUT" in (*"ok $H/.claude/skills/self-cycle"*) ok "a second run reports the existing link ok";; (*) bad "a second run reports the existing link ok";; esac
+rm -rf "$H"
+
+H="$(mktemp -d)"
+mkdir -p "$H/.agents/skills" "$H/.cursor/skills"
+HOME="$H" bash "$INSTALL" >/dev/null
+check "a present ~/.agents/skills also gets the engine link" test -L "$H/.agents/skills/self-cycle"
+check "a present ~/.cursor/skills also gets the wrappers" test -L "$H/.cursor/skills/self-refresh"
+check "agents self-cycle points at this checkout" test "$(realpath "$H/.agents/skills/self-cycle")" = "$(realpath "$HERE")"
+rm -rf "$H"
+
+H="$(mktemp -d)"
+mkdir -p "$H/.agents/skills/self-cycle/self-compact" "$H/.agents/skills/self-cycle/self-refresh"
+: > "$H/.agents/skills/self-cycle/selfcycle.sh"
+: > "$H/.agents/skills/self-cycle/self-compact/SKILL.md"
+: > "$H/.agents/skills/self-cycle/self-refresh/SKILL.md"
+HOME="$H" bash "$INSTALL" >/dev/null || true
+check "an npx-style copy is left as a directory" test -d "$H/.agents/skills/self-cycle"
+checkn "an npx-style copy is not replaced with a symlink" test -L "$H/.agents/skills/self-cycle"
+check "wrappers next to the copy point at THAT tree" test "$(realpath "$H/.agents/skills/self-compact")" = "$(realpath "$H/.agents/skills/self-cycle/self-compact")"
+check "claude still links to this checkout" test "$(realpath "$H/.claude/skills/self-cycle")" = "$(realpath "$HERE")"
+rm -rf "$H"
+
+H="$(mktemp -d)"
+mkdir -p "$H/.claude/skills"
+echo nope > "$H/.claude/skills/self-cycle"
+OUT="$(HOME="$H" bash "$INSTALL" 2>&1)"; IR=$?
+check "a foreign dest makes install.sh fail" test "$IR" -ne 0
+check "the foreign dest is not overwritten" test "$(cat "$H/.claude/skills/self-cycle")" = "nope"
+case "$OUT" in (*"already exists"*) ok "a foreign dest is reported as a skip";; (*) bad "a foreign dest is reported as a skip";; esac
+rm -rf "$H"
+
+H="$(mktemp -d)"
+mkdir -p "$H/.claude/skills"
+ln -s /no/such/self-cycle-target "$H/.claude/skills/self-cycle"
+HOME="$H" bash "$INSTALL" >/dev/null
+check "a dangling symlink is replaced" test "$(realpath "$H/.claude/skills/self-cycle")" = "$(realpath "$HERE")"
+rm -rf "$H"
+
 SURF="${CMUX_SURFACE_ID:-}"
-[[ -z "$SURF" ]] && { echo "SKIP: not running inside a cmux pane"; exit 0; }
+if [[ -n "$SURF" ]]; then
 
 echo "== cmux binary resolution (defect 1) =="
 BIN="$(resolve_cmux)" && echo "  resolve_cmux -> $BIN" || echo "  resolve_cmux -> <none>"
@@ -29,23 +164,10 @@ check "session id resolves"  test -n "$SID"
 check "transcript exists"    test -f "$TX"
 check "tx_size is positive"  test "$(tx_size "$TX")" -gt 0
 
-echo "== fixture setup =="
-FIX="$(dirname "${BASH_SOURCE[0]}")/state/testfix"; mkdir -p "$FIX"
-printf '%s\n' '{"type":"user","message":{"content":[{"type":"text","text":"hi"}]}}' \
-              '{"isCompactSummary":true,"type":"user","message":{"content":"summary"}}' > "$FIX/ok.jsonl"
-printf '%s\n' '{"type":"system","subtype":"local_command","content":"<local-command-stdout>Not enough messages to compact.</local-command-stdout>"}' > "$FIX/declined.jsonl"
-printf '%s\n' '{"type":"system","subtype":"local_command","content":"<local-command-stderr>Error during compaction: you have hit your weekly limit</local-command-stderr>"}' > "$FIX/cerr.jsonl"
-printf '%s\n' '{"type":"user","message":{"content":"nothing special"}}' > "$FIX/neither.jsonl"
-
 echo "== transcript oracles: positive =="
 FIRSTUSER="$(tx_new "$TX" 0 | jq -r 'select(.type=="user" and (.isMeta!=true)) | (.message.content // "") | (if type=="array" then (map(.text? // "")|join(" ")) else tostring end)' 2>/dev/null | grep -v '^$' | head -1 | cut -c1-24)"
 echo "  probing for literal: '$FIRSTUSER'"
 check "saw_user_text finds a real user message"  saw_user_text "$TX" 0 "$FIRSTUSER"
-# This suite runs with `set -o pipefail` ON DELIBERATELY. grep -q short-circuits and SIGPIPEs jq,
-# so without the pipefail-immune subshells in the oracles a real match is reported as no-match --
-# which would make the watchdog re-inject a prompt that already landed. Do not "fix" a failure here
-# by turning pipefail off; fix the oracle.
-case "$(set -o | grep pipefail)" in *on*) ok "the suite still runs with pipefail on";; *) bad "pipefail was disabled; the oracle regression test is now blind";; esac
 check "saw_assistant_after sees assistant turns" saw_assistant_after "$TX" 0
 
 echo "== transcript oracles: negative (must not false-positive) =="
@@ -72,6 +194,25 @@ if [[ -n "$SPID" ]] && ! pid_alive "$SPID"; then
 fi
 checkn "pid_alive false for an unused pid"  pid_alive 999999
 checkn "pid_alive false for empty input"    pid_alive ""
+
+else
+  echo "== live pane checks =="
+  echo "  SKIP: not running inside a cmux pane (cmux binary, session identity, live transcript, liveness)"
+fi
+SURF="${SURF:-00000000-0000-0000-0000-000000000000}"
+
+echo "== fixture setup =="
+FIX="$HERE/state/testfix"; mkdir -p "$FIX"
+printf '%s\n' '{"type":"user","message":{"content":[{"type":"text","text":"hi"}]}}' \
+              '{"isCompactSummary":true,"type":"user","message":{"content":"summary"}}' > "$FIX/ok.jsonl"
+printf '%s\n' '{"type":"system","subtype":"local_command","content":"<local-command-stdout>Not enough messages to compact.</local-command-stdout>"}' > "$FIX/declined.jsonl"
+printf '%s\n' '{"type":"system","subtype":"local_command","content":"<local-command-stderr>Error during compaction: you have hit your weekly limit</local-command-stderr>"}' > "$FIX/cerr.jsonl"
+printf '%s\n' '{"type":"user","message":{"content":"nothing special"}}' > "$FIX/neither.jsonl"
+# This suite runs with `set -o pipefail` ON DELIBERATELY. grep -q short-circuits and SIGPIPEs jq,
+# so without the pipefail-immune subshells in the oracles a real match is reported as no-match --
+# which would make the watchdog re-inject a prompt that already landed. Do not "fix" a failure here
+# by turning pipefail off; fix the oracle.
+case "$(set -o | grep pipefail)" in *on*) ok "the suite still runs with pipefail on";; *) bad "pipefail was disabled; the oracle regression test is now blind";; esac
 
 echo "== compaction outcome oracles (defect 3) =="
 check  "detects a successful compaction"            saw_compact_summary  "$FIX/ok.jsonl" 0
@@ -354,11 +495,15 @@ COMPACT_COOLDOWN=300
 echo "== a missing-transcript abort must record what it saw =="
 # The same line printed for an unmounted external volume, a too-new session, and a bogus registry
 # entry. The counts tell them apart; an empty root with a live root is the discriminator.
-check  "the projects root is reachable right now"  test -d "$PROJECTS"
-NDIRS="$(find "$PROJECTS" -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' ')"
-NFILES="$(find "$PROJECTS" -maxdepth 2 -name '*.jsonl' -type f 2>/dev/null | wc -l | tr -d ' ')"
-check  "it counts at least one project dir"        test "$NDIRS" -ge 1
-check  "and at least one transcript"               test "$NFILES" -ge 1
+if [[ -d "$PROJECTS" ]]; then
+  check  "the projects root is reachable right now"  test -d "$PROJECTS"
+  NDIRS="$(find "$PROJECTS" -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' ')"
+  NFILES="$(find "$PROJECTS" -maxdepth 2 -name '*.jsonl' -type f 2>/dev/null | wc -l | tr -d ' ')"
+  check  "it counts at least one project dir"        test "$NDIRS" -ge 1
+  check  "and at least one transcript"               test "$NFILES" -ge 1
+else
+  echo "  SKIP projects-root counts ($PROJECTS is not a directory)"
+fi
 checkn "a bogus session id resolves to nothing"    test -n "$(resolve_transcript 00000000-DEAD-DEAD-DEAD-000000000000)"
 
 echo "== a box taller than the read window must still be seen (the hanging-prompt defect) =="

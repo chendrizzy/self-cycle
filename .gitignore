@@ -1,2 +1,8 @@
 state/
 .omc/
+.DS_Store
+*.swp
+*~
+*.bak
+*.log
+.env

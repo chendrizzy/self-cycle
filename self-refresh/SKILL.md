@@ -15,7 +15,9 @@ so it continues instead of sitting idle. The conversation survives; the process 
 Write a continuation prompt describing **the actual outstanding work**, then run:
 
 ```bash
-~/.claude/skills/self-cycle/selfcycle.sh refresh "<continuation prompt>"
+ENGINE="${SELFCYCLE_HOME:-$HOME/.claude/skills/self-cycle}/selfcycle.sh"
+[ -f "$ENGINE" ] || ENGINE="$HOME/.agents/skills/self-cycle/selfcycle.sh"
+bash "$ENGINE" refresh "<continuation prompt>"
 ```
 
 Make it specific — name the current task, the next concrete step, and what is already done and must
@@ -81,7 +83,7 @@ the whole reason a session cannot restart itself synchronously.
    Both layers are needed: the transcript alone cannot tell our Enter from a human's, so
    transcript-only verification once scored an operator's manual rescue as its own success.
 
-Terminal outcome lands in `~/.claude/skills/self-cycle/state/selfcycle.log`.
+Terminal outcome lands in `state/selfcycle.log` next to the engine.
 
 ## Healing
 
@@ -149,9 +151,10 @@ Terminal outcome lands in `~/.claude/skills/self-cycle/state/selfcycle.log`.
 ## Recovery
 
 ```bash
-~/.claude/skills/self-cycle/selfcycle.sh status   # is a cycle armed? recent log lines
-~/.claude/skills/self-cycle/selfcycle.sh abort    # really cancel: kill the watchdog, retire state
-~/.claude/skills/self-cycle/selfcycle.sh doctor   # finish a cycle whose watchdog died
+bash "$ENGINE" status   # is a cycle armed? recent log lines
+bash "$ENGINE" abort    # really cancel: kill the watchdog, retire state
+bash "$ENGINE" doctor   # finish a cycle whose watchdog died
 ```
 
 If a session came back from a restart but was never re-prompted, `doctor` re-arms the delivery.
+Use the same `ENGINE` path as above.

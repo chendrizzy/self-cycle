@@ -14,7 +14,9 @@ Compacts **your own** session, then re-prompts you so the work continues instead
 Write a continuation prompt describing **the actual outstanding work**, then run:
 
 ```bash
-~/.claude/skills/self-cycle/selfcycle.sh compact "<continuation prompt>"
+ENGINE="${SELFCYCLE_HOME:-$HOME/.claude/skills/self-cycle}/selfcycle.sh"
+[ -f "$ENGINE" ] || ENGINE="$HOME/.agents/skills/self-cycle/selfcycle.sh"
+bash "$ENGINE" compact "<continuation prompt>"
 ```
 
 The prompt is what future-you wakes up to, so make it specific: name the current task, the next
@@ -22,7 +24,7 @@ concrete step, and anything already finished that must not be redone. A vague pr
 reason a resumed session dithers. Example:
 
 ```bash
-~/.claude/skills/self-cycle/selfcycle.sh compact "Continue the payments-service retry refactor. The test fixtures are already seeded and all 12 migrations are applied - do not re-run them. Next step: extract the backoff helper out of worker.ts into lib/retry.ts, then update its three call sites. Do not ask the user what to do next."
+bash "$ENGINE" compact "Continue the payments-service retry refactor. The test fixtures are already seeded and all 12 migrations are applied - do not re-run them. Next step: extract the backoff helper out of worker.ts into lib/retry.ts, then update its three call sites. Do not ask the user what to do next."
 ```
 
 **Then end your turn immediately.** Say one sentence telling the user you armed it. Do not start new
@@ -47,8 +49,8 @@ Compacting again cannot improve on the compaction it already has, and each armin
 `/compact` and more lost detail. Override with `SELFCYCLE_COMPACT_COOLDOWN=0` only if you genuinely
 need a second one.
 
-Progress and the terminal outcome land in `~/.claude/skills/self-cycle/state/selfcycle.log`. Lines
-are prefixed with the first 8 characters of the surface id, because every cycle on the machine
+Progress and the terminal outcome land in `state/selfcycle.log` next to the engine. Lines are
+prefixed with the first 8 characters of the surface id, because every cycle on the machine
 appends to that one file.
 
 ## What the watchdog does
@@ -145,10 +147,10 @@ If it still cannot deliver, it fires a `cmux notify` and flashes the pane. It ne
 ## Recovery
 
 ```bash
-~/.claude/skills/self-cycle/selfcycle.sh status   # is a cycle armed? recent log lines
-~/.claude/skills/self-cycle/selfcycle.sh abort    # really cancel: kill the watchdog, retire state
-~/.claude/skills/self-cycle/selfcycle.sh doctor   # finish a cycle whose watchdog died
+bash "$ENGINE" status   # is a cycle armed? recent log lines
+bash "$ENGINE" abort    # really cancel: kill the watchdog, retire state
+bash "$ENGINE" doctor   # finish a cycle whose watchdog died
 ```
 
 Run `doctor` if a session came back but never got re-prompted — it re-arms any orphaned cycle whose
-continuation was never delivered.
+continuation was never delivered. Use the same `ENGINE` path as above.

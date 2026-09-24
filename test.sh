@@ -409,6 +409,19 @@ checkn "full-payload check rejects a TRUNCATED copy"                    saw_user
 check  "full-payload check accepts a complete copy"                     saw_user_text "$FIX/whole.jsonl" 0 "$WHOLE"
 check  "and still finds it when a truncated copy came first"            saw_user_text "$FIX/whole.jsonl" 0 "$WHOLE"
 
+# 2026-09-24, both shapes copied from a live transcript: the session's own compaction summary quoted
+# the bare nonce (read as TRUNCATED, re-typed five times), and a message typed while the session was
+# mid-turn arrived only as a queued_command attachment (never read, so a busy session never confirmed).
+printf '{"isCompactSummary":true,"type":"user","message":{"content":"armed a self-compact earlier (nonce %s)."}}\n' "$NONCE" > "$FIX/summary.jsonl"
+printf '{"type":"attachment","attachment":{"type":"queued_command","prompt":"%s"}}\n' "$WHOLE" > "$FIX/queued.jsonl"
+ASSIST='{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'
+{ cat "$FIX/summary.jsonl"; printf '%s\n' "$ASSIST"; } > "$FIX/summary-assist.jsonl"
+{ cat "$FIX/queued.jsonl";  printf '%s\n' "$ASSIST"; } > "$FIX/queued-assist.jsonl"
+checkn "a compaction summary quoting the nonce is not a delivery"         saw_user_text "$FIX/summary.jsonl" 0 "$NONCE"
+check  "a message queued mid-turn is a delivery, whole"                    saw_user_text "$FIX/queued.jsonl" 0 "$WHOLE"
+checkn "an assistant turn after the summary does not prove our prompt ran" saw_assistant_after_text "$FIX/summary-assist.jsonl" 0 "$NONCE"
+check  "an assistant turn after a queued delivery does"                    saw_assistant_after_text "$FIX/queued-assist.jsonl" 0 "$NONCE"
+
 echo "== a proven submission must never be retyped (the duplicate-/compact defect) =="
 # A busy session does not write a queued message to the transcript until its turn ends, and a human
 # who deletes our injection has refused it. Both look identical to a transcript oracle: no record.
@@ -440,6 +453,14 @@ submit()        { SUBMITS=$((SUBMITS+1)); return 0; }
 saw_user_text() { case "$3" in "NONCE-X") return 0 ;; *) return 1 ;; esac; }
 submit_until_seen "$SURF" "$FIX/ok.jsonl" 0 "body" "NONCE-X" "t-trunc" "whole-body"; RC=$?
 check  "a TRUNCATED arrival is still re-injected" test "$SUBMITS" -gt 1
+
+# The live defect end to end, with the REAL oracle: a summary that quotes the nonce is not an arrival
+# at all, so the prompt is typed once and reported unprocessed - never re-typed as "truncated".
+eval "$REAL_SAW"
+SUBMITS=0
+submit_until_seen "$SURF" "$FIX/summary.jsonl" 0 "body" "$NONCE" "t-summary" "$WHOLE"; RC=$?
+check  "a summary quoting the nonce is typed ONCE, not re-typed as truncated" test "$SUBMITS" -eq 1
+check  "and is reported submitted-but-unprocessed (rc 3)"                    test "$RC" -eq 3
 
 eval "$REAL_SUBMIT"; eval "$REAL_SAW"; eval "$REAL_DIALOGS"; eval "$REAL_EXCERPT"
 POLL=3

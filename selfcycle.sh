@@ -184,7 +184,21 @@ tx_new() {
   tail -c "+$(( off + 1 ))" "$f" 2>/dev/null
 }
 
-# A user record whose text contains <needle>. Handles content as string OR content-block array.
+# The text of every record that is INPUT the session received, one per record; everything else
+# yields nothing. Only two shapes qualify:
+#   - a user record that is neither meta nor a compaction summary. The summary is written BY the
+#     session and quotes what it remembers, including our nonce, bare, because the arm command
+#     printed it. Letting it vote read "nonce present, body missing" as TRUNCATED on every poll, and
+#     the engine re-typed the continuation five times into a busy session (2026-09-24).
+#   - a queued_command attachment: what a message typed while the session is MID-TURN becomes. It
+#     never appears as a user record, so without it a busy session could never confirm.
+DELIVERED_JQ='def text: if type=="array" then (map(.text? // "") | join(" ")) else tostring end;
+  def delivered:
+    if .type=="user" and (.isMeta != true) and (.isCompactSummary != true) then (.message.content // "") | text
+    elif .type=="attachment" and .attachment.type=="queued_command" then (.attachment.prompt // "") | text
+    else empty end;'
+
+# A delivered record (see DELIVERED_JQ) whose text contains <needle>.
 # NOTE: `jq -e` derives its exit status from the LAST value it emitted, not from "any value was
 # true". Asking jq for a boolean per record therefore reports the verdict of the final record only —
 # which made this return false whenever the nonce was not in the very last message, causing endless
@@ -200,9 +214,7 @@ saw_user_text() {
   local f="$1" off="$2" needle="$3"
   ( set +o pipefail
     tx_new "$f" "$off" \
-      | jq -r 'select(.type=="user" and (.isMeta != true))
-               | (.message.content // "")
-               | (if type=="array" then (map(.text? // "") | join(" ")) else tostring end)' 2>/dev/null \
+      | jq -r "$DELIVERED_JQ delivered" 2>/dev/null \
       | grep -qF -- "$needle" )
 }
 
@@ -255,9 +267,9 @@ saw_assistant_after_text() {
   local f="$1" off="$2" needle="$3"
   ( set +o pipefail
     tx_new "$f" "$off" \
-      | jq -r --arg n "$needle" '
-          if .type=="user" and ((.message.content // "") | tostring | contains($n)) then "NONCE"
-          elif .type=="assistant" then "ASSIST"
+      | jq -r --arg n "$needle" "$DELIVERED_JQ"'
+          if .type=="assistant" then "ASSIST"
+          elif ([delivered | contains($n)] | any) then "NONCE"
           else empty end' 2>/dev/null \
       | awk '/^NONCE$/{seen=1; next} seen && /^ASSIST$/{found=1; exit} END{exit !found}' )
 }

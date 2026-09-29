@@ -26,6 +26,8 @@ PROJECTS="${SELFCYCLE_PROJECTS:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects}"
 # ---- tunables (env-overridable) ---------------------------------------------------------------
 PROCESS_WAIT_SECS="${SELFCYCLE_PROCESS_WAIT_SECS:-600}"  # wait for a PROVEN-submitted message to run
 PROCESS_NOTE_SECS="${SELFCYCLE_PROCESS_NOTE_SECS:-60}"   # how often to log that we are still waiting
+SENDNOW_AFTER_SECS="${SELFCYCLE_SENDNOW_AFTER_SECS:-60}" # a /compact queued this long gets force-sent
+SENDNOW_MAX="${SELFCYCLE_SENDNOW_MAX:-4}"                # send-now presses before just waiting it out
 SEND_ATTEMPTS="${SELFCYCLE_SEND_ATTEMPTS:-8}"          # re-injections before giving up on a prompt
 COMPACT_COOLDOWN="${SELFCYCLE_COMPACT_COOLDOWN:-300}"  # refuse to compact a session that just did
 COMPACT_TIMEOUT="${SELFCYCLE_COMPACT_TIMEOUT:-900}"    # wait for compaction to finish
@@ -241,6 +243,18 @@ saw_compact_declined() {
     tx_new "$1" "$2" \
       | jq -r 'select(.type=="system" and .subtype=="local_command") | (.content // "") | tostring' 2>/dev/null \
       | grep -qiE 'Not enough messages to compact|No conversation to compact|Nothing to compact' )
+}
+
+# An active /goal whose condition is unmet re-opens the turn every time it tries to end, so a /compact
+# queued behind that turn never runs. Claude Code records each such block in the transcript. Verified
+# shape (2.1.284), from a session whose last 4 self-compacts all ended compact-accepted-not-run:
+#   {"type":"attachment","attachment":{"type":"goal_status","met":false,"condition":"..."}}
+# A transcript record, not the "/goal active" footer: chrome is exactly what this engine never trusts.
+saw_goal_blocking() {
+  ( set +o pipefail
+    tx_new "$1" "$2" \
+      | jq -r 'select(.type=="attachment" and .attachment.type=="goal_status" and .attachment.met==false) | "BLOCKED"' 2>/dev/null \
+      | grep -q BLOCKED )
 }
 
 saw_assistant_after() {                   # ANY assistant record past the cursor
@@ -614,9 +628,29 @@ compact_effect_seen() {
 }
 
 
+# Force the input queue to run NOW. Claude Code queues anything submitted mid-turn until the turn
+# ends, and two things keep a turn from ending: long tool/subagent work, and an unmet /goal whose
+# stop-hook re-opens the turn every time it tries to end. A /compact queued behind either never runs.
+# 2.1.284 binds send-now to BOTH ctrl+enter and the chord ctrl+x ctrl+s ("chat:sendNow"); it sends the
+# queue immediately and moves running tools to the background instead of cancelling the turn.
+# Nothing is typed, so a press can never submit a second /compact. Presses alternate: ctrl+enter first
+# (the documented key), then the chord, because the same release's changelog notes terminals that
+# deliver ctrl+enter as a plain newline. The box is cleared before the chord so such a stray newline
+# is not sent along with the queue.
+send_now() {
+  local surf="$1" n="$2"
+  if (( n % 2 == 1 )); then
+    cmuxr send-key --surface "$surf" ctrl+enter >/dev/null 2>&1 && return 0
+    log "WARN cmux could not send ctrl+enter; using the ctrl+x ctrl+s chord instead"
+  fi
+  clear_input "$surf" >/dev/null
+  cmuxr send-key --surface "$surf" ctrl+x >/dev/null 2>&1 \
+    && cmuxr send-key --surface "$surf" ctrl+s >/dev/null 2>&1
+}
+
 submit_until_seen() {
-  local surf="$1" f="$2" off="$3" text="$4" needle="$5" label="$6" whole="${7:-}" alt="${8:-}"
-  local attempt rc waited resend next_note sent=0
+  local surf="$1" f="$2" off="$3" text="$4" needle="$5" label="$6" whole="${7:-}" alt="${8:-}" force="${9:-}"
+  local attempt rc waited resend next_note sent=0 sub_off pressed=0 next_press=0 why
   for (( attempt = 1; attempt <= SEND_ATTEMPTS; attempt++ )); do
     handle_dialogs "$surf"
     # If submit() could not even get the text in and submitted, there is nothing to wait for.
@@ -667,12 +701,28 @@ submit_until_seen() {
     # the whole processing budget instead. Only a TRUNCATED arrival earns a resend, because that is
     # a positive observation that the payload on disk is wrong rather than an absence of evidence.
     waited=0; resend=0; next_note="$PROCESS_NOTE_SECS"
+    # Goal evidence counts only from HERE on: a goal_status written before our payload was queued
+    # says nothing about whether the payload is stuck.
+    sub_off="$(tx_size "$f")"
     while (( waited < PROCESS_WAIT_SECS )); do
       sleep "$POLL"; waited=$(( waited + POLL ))
       # The effect counts as success even if the command record never matched.
       if [[ -n "$alt" ]] && "$alt" "$f" "$off"; then
         log "OK $label took effect (observed directly, attempt $attempt, ${waited}s)"
         return 0
+      fi
+      # Proven queued (it left the box) and not yet run. Force the queue through instead of waiting
+      # out a turn that an unmet /goal may never let end. Presses are spaced SENDNOW_AFTER_SECS apart
+      # so each one gets a fair chance to take effect before the next.
+      if [[ -n "$force" ]] && (( pressed < SENDNOW_MAX && waited >= next_press )); then
+        why=""
+        if saw_goal_blocking "$f" "$sub_off"; then why="an unmet /goal re-opened the turn"
+        elif (( waited >= SENDNOW_AFTER_SECS )); then why="queued ${waited}s behind a turn that has not ended"; fi
+        if [[ -n "$why" ]]; then
+          pressed=$(( pressed + 1 )); next_press=$(( waited + SENDNOW_AFTER_SECS ))
+          log "$label is blocked ($why); forcing the queue with send-now (press $pressed/$SENDNOW_MAX)"
+          send_now "$surf" "$pressed" || log "WARN send-now press $pressed could not be delivered to the pane"
+        fi
       fi
       if saw_user_text "$f" "$off" "$needle"; then
         # The nonce landed. Did ALL of it land? Any-match over the window, so once a complete copy
@@ -740,7 +790,7 @@ handle_dialogs() {
 do_compact() {
   local surf="$1" f="$2" off="$3" prompt="$4" nonce="$5" armed_pid="${6:-}" outcome="compacted"
   local src
-  submit_until_seen "$surf" "$f" "$off" "/compact" "/compact" "compact-command" "" compact_effect_seen; src=$?
+  submit_until_seen "$surf" "$f" "$off" "/compact" "/compact" "compact-command" "" compact_effect_seen sendnow; src=$?
   if (( src != 0 )); then
     if (( src == 3 )); then
       # The box took it and emptied, but it never ran. Either it is queued behind the session's

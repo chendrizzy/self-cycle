@@ -110,6 +110,23 @@ If it still cannot deliver, it fires a `cmux notify` and flashes the pane. It ne
   short copy on disk is evidence the payload is wrong, not an absence of evidence.
 - Injecting mid-turn does not interrupt the session and is not dropped — but the queued message is
   invisible to the transcript until it runs, so never read transcript silence as non-delivery.
+- **A queued `/compact` is force-sent, never retyped.** Claude Code runs a mid-turn message only when
+  the turn ends, and two things keep a turn from ending: long tool/subagent work, and an **unmet
+  `/goal`**, whose stop-hook re-opens the turn every time it tries to end. That one cost four
+  consecutive `compact-accepted-not-run` cycles. So once `/compact` has provably left the box, the
+  watchdog presses Claude Code's **send-now** key when either blocker is detected:
+  - **goal** — a transcript record `{"type":"attachment","attachment":{"type":"goal_status","met":false}}`
+    written *after* `/compact` was queued (transcript, not the `/goal active` footer) → press at once;
+  - **queue** — `/compact` still has not run `SELFCYCLE_SENDNOW_AFTER_SECS` (default 60) after it was
+    queued → press.
+
+  Presses alternate `ctrl+enter` and the chord `ctrl+x ctrl+s` (both bound to `chat:sendNow` in
+  2.1.284; some terminals deliver `ctrl+enter` as a newline, so the box is cleared before each chord),
+  spaced `SELFCYCLE_SENDNOW_AFTER_SECS` apart, at most `SELFCYCLE_SENDNOW_MAX` (default 4). Send-now
+  moves running tools to the background rather than cancelling the turn, and nothing is typed, so it
+  can never produce a second `/compact`. This **does** interrupt the session's current turn — safe
+  only because everything worth keeping was saved before the skill was armed. The continuation prompt
+  is not forced: it is delivered mid-turn as an ordinary queued message.
 - Every `cmux` call retries 4x with backoff, because socket writes can transiently fail.
 - A hard 30-minute deadline kills the watchdog, **announcing itself in the log and by notify first**
   so a death-by-cap is never mistaken for the machine sleeping; a lock stops two cycles racing.

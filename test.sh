@@ -358,6 +358,80 @@ check  "nonce-anchored: assistant AFTER the nonce does count"         saw_assist
 checkn "nonce-anchored: absent nonce never passes"                    saw_assistant_after_text "$FIX/after.jsonl"  0 "NONCE-THAT-DOES-NOT-EXIST"
 checkn "nonce-anchored: respects the offset cursor"                   saw_assistant_after_text "$FIX/after.jsonl" "$(tx_size "$FIX/after.jsonl")" "$NONCE"
 
+echo "== a /compact stuck behind an unmet /goal or a long turn gets force-sent =="
+# 2026-09-28/29: four consecutive self-compacts ended compact-accepted-not-run. /compact was queued,
+# an unmet /goal re-opened the turn at every attempted end (a goal_status met:false record each
+# time), so the turn never ended and the queue never drained. The fix presses send-now; it must
+# never TYPE anything, because a second /compact is the one outcome this engine exists to prevent.
+GOALREC='{"type":"attachment","attachment":{"type":"goal_status","met":false,"condition":"x"}}'
+printf '%s\n' "$GOALREC" > "$FIX/goal.jsonl"
+printf '%s\n' '{"type":"attachment","attachment":{"type":"goal_status","met":true,"condition":"x"}}' > "$FIX/goalmet.jsonl"
+check  "an unmet goal_status is seen as blocking"   saw_goal_blocking "$FIX/goal.jsonl" 0
+checkn "a MET goal does not block"                   saw_goal_blocking "$FIX/goalmet.jsonl" 0
+checkn "plain traffic is not a goal block"           saw_goal_blocking "$FIX/neither.jsonl" 0
+checkn "a goal block before the cursor is ignored"   saw_goal_blocking "$FIX/goal.jsonl" "$(tx_size "$FIX/goal.jsonl")"
+
+# Drive submit_until_seen's wait loop with every pane effect stubbed. submit() "succeeds" (the payload
+# left the box, i.e. it is queued); KEYS records every key the loop sends; TYPED counts text sends.
+SAVED_FNS="$(declare -f cmuxr submit clear_input 2>/dev/null)"
+SAVED_VARS="POLL=$POLL PROCESS_WAIT_SECS=$PROCESS_WAIT_SECS SENDNOW_AFTER_SECS=$SENDNOW_AFTER_SECS SENDNOW_MAX=$SENDNOW_MAX PROCESS_NOTE_SECS=$PROCESS_NOTE_SECS"
+KEYS=""; TYPED=0; FAKE_SCREEN=""
+cmuxr() {
+  case "$1" in
+    send-key) KEYS="$KEYS ${4:-}" ;;
+    send) TYPED=$((TYPED+1)) ;;
+    read-screen) printf '%s' "$FAKE_SCREEN" ;;
+  esac
+  return 0
+}
+submit() { return 0; }
+clear_input() { return 0; }
+sleep() { :; }                                    # time is counted by the loop, not the clock
+POLL=1; PROCESS_NOTE_SECS=1000; SENDNOW_AFTER_SECS=2; SENDNOW_MAX=3; PROCESS_WAIT_SECS=7
+never_ran() { return 1; }
+
+# Queued behind a long turn, no goal: presses at 2s, 4s, 6s, alternating ctrl+enter / chord, cap 3.
+LOG="$FIX/sendnow-queued.log"; : > "$LOG"; KEYS=""; TYPED=0
+cp "$FIX/neither.jsonl" "$FIX/sn.jsonl"
+submit_until_seen "$SURF" "$FIX/sn.jsonl" 0 "/compact" "/compact" "compact-command" "" never_ran sendnow; rc=$?
+echo "  keys sent -> [$KEYS]"
+check  "a long-queued /compact is force-sent"          test "$KEYS" = " ctrl+enter ctrl+x ctrl+s ctrl+enter"
+check  "presses stop at SENDNOW_MAX"                    test "$(grep -c 'forcing the queue' "$LOG")" -eq 3
+check  "force-sending never types a second /compact"    test "$TYPED" -eq 0
+check  "an unrun /compact still ends compact-accepted-not-run (rc 3)" test "$rc" -eq 3
+check  "the log names the queue as the blocker"         grep -q 'queued [0-9]*s behind a turn' "$LOG"
+
+# An unmet /goal fires AFTER the payload is queued: press on the first poll and name the goal.
+LOG="$FIX/sendnow-goal.log"; : > "$LOG"; KEYS=""
+cp "$FIX/neither.jsonl" "$FIX/sn.jsonl"
+goal_fires() { [[ -f "$FIX/sn.fired" ]] || { printf '%s\n' "$GOALREC" >> "$FIX/sn.jsonl"; : > "$FIX/sn.fired"; }; return 1; }
+rm -f "$FIX/sn.fired"
+submit_until_seen "$SURF" "$FIX/sn.jsonl" 0 "/compact" "/compact" "compact-command" "" goal_fires sendnow
+case "$(grep -m1 'forcing the queue' "$LOG")" in (*"unmet /goal"*"press 1/3"*) ok "an unmet /goal triggers the first press";; (*) bad "an unmet /goal triggers the first press";; esac
+
+# A goal_status from BEFORE the payload was queued must not trigger a press by itself.
+LOG="$FIX/sendnow-stale.log"; : > "$LOG"; KEYS=""
+cp "$FIX/goal.jsonl" "$FIX/sn.jsonl"; SENDNOW_AFTER_SECS=100
+submit_until_seen "$SURF" "$FIX/sn.jsonl" 0 "/compact" "/compact" "compact-command" "" never_ran sendnow
+check  "a pre-queue goal_status alone presses nothing"  test -z "$KEYS"
+SENDNOW_AFTER_SECS=2
+
+# Once compaction takes effect, the loop returns and presses nothing more.
+LOG="$FIX/sendnow-done.log"; : > "$LOG"; KEYS=""; N=0
+ran_on_third() { N=$((N+1)); (( N >= 3 )); }
+submit_until_seen "$SURF" "$FIX/neither.jsonl" 0 "/compact" "/compact" "compact-command" "" ran_on_third sendnow; rc=$?
+check  "a compaction that takes effect returns success" test "$rc" -eq 0
+check  "no further press after it took effect"          test "$KEYS" = " ctrl+enter"
+
+# Only the compact phase forces: the continuation prompt is delivered as a queued_command mid-turn.
+LOG="$FIX/sendnow-off.log"; : > "$LOG"; KEYS=""
+submit_until_seen "$SURF" "$FIX/neither.jsonl" 0 "hello" "NEEDLE-ABSENT" "continuation-prompt" "" "" ""
+check  "without the force flag nothing is pressed"      test -z "$KEYS"
+
+unset -f cmuxr submit clear_input sleep never_ran goal_fires ran_on_third
+eval "$SAVED_FNS"; eval "$SAVED_VARS"
+rm -f "$FIX/sn.jsonl" "$FIX/sn.fired"
+
 echo "== abort actually aborts =="
 # Releasing the lock was not cancelling: the watchdog never re-reads it, so the operator was told
 # ABORTED and then had their pane respawned ~8s later anyway. Uses an obviously fake surface id and

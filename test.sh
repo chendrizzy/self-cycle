@@ -390,12 +390,12 @@ sleep() { :; }                                    # time is counted by the loop,
 POLL=1; PROCESS_NOTE_SECS=1000; SENDNOW_AFTER_SECS=2; SENDNOW_MAX=3; PROCESS_WAIT_SECS=7
 never_ran() { return 1; }
 
-# Queued behind a long turn, no goal: presses at 2s, 4s, 6s, alternating ctrl+enter / chord, cap 3.
+# Queued behind a long turn, no goal: ctrl+enter at 2s, 4s, 6s, cap 3.
 LOG="$FIX/sendnow-queued.log"; : > "$LOG"; KEYS=""; TYPED=0
 cp "$FIX/neither.jsonl" "$FIX/sn.jsonl"
 submit_until_seen "$SURF" "$FIX/sn.jsonl" 0 "/compact" "/compact" "compact-command" "" never_ran sendnow; rc=$?
 echo "  keys sent -> [$KEYS]"
-check  "a long-queued /compact is force-sent"          test "$KEYS" = " ctrl+enter ctrl+x ctrl+s ctrl+enter"
+check  "a long-queued /compact is force-sent"          test "$KEYS" = " ctrl+enter ctrl+enter ctrl+enter"
 check  "presses stop at SENDNOW_MAX"                    test "$(grep -c 'forcing the queue' "$LOG")" -eq 3
 check  "force-sending never types a second /compact"    test "$TYPED" -eq 0
 check  "an unrun /compact still ends compact-accepted-not-run (rc 3)" test "$rc" -eq 3
@@ -428,9 +428,42 @@ LOG="$FIX/sendnow-off.log"; : > "$LOG"; KEYS=""
 submit_until_seen "$SURF" "$FIX/neither.jsonl" 0 "hello" "NEEDLE-ABSENT" "continuation-prompt" "" "" ""
 check  "without the force flag nothing is pressed"      test -z "$KEYS"
 
+# The chord is only a fallback: used when cmux cannot send ctrl+enter at all.
+KEYS=""
+cmuxr() { case "$1" in send-key) [[ "${4:-}" == ctrl+enter ]] && return 1; KEYS="$KEYS ${4:-}" ;; esac; return 0; }
+send_now "$SURF"
+check  "a failed ctrl+enter falls back to the chord"    test "$KEYS" = " ctrl+x ctrl+s"
+
 unset -f cmuxr submit clear_input sleep never_ran goal_fires ran_on_third
 eval "$SAVED_FNS"; eval "$SAVED_VARS"
 rm -f "$FIX/sn.jsonl" "$FIX/sn.fired"
+
+echo "== a forked pane resolves to the transcript its process is writing =="
+# 2026-10-01: after a fork the pane announced NEW (same pid) 5s after ORIG, but the process kept
+# writing ORIG's transcript and NEW never got one, so arming aborted. Fake registry + projects root.
+FK="$FIX/fork"; rm -rf "$FK"; mkdir -p "$FK/projects/-proj" "$FK/projects/-other"
+P="FORKPANE"; ORIG=orig-0000; NEW=new-0000; OLD=old-0000; DECOY=decoy-0000
+touch -t 202601010000 "$FK/projects/-proj/$OLD.jsonl"            # earlier session, earlier process
+touch -t 202601010100 "$FK/projects/-proj/$ORIG.jsonl"           # the file actually being written
+touch -t 202601010200 "$FK/projects/-other/$DECOY.jsonl"         # newest of all, but another pane
+cat > "$FK/reg.json" <<EOF
+{"activeSessionsBySurface":{"$P":{"sessionId":"$NEW"},"OTHERPANE":{"sessionId":"$DECOY"}},
+ "sessions":{"$NEW":{"surfaceId":"$P","pid":2993},"$ORIG":{"surfaceId":"$P","pid":2993},
+             "$OLD":{"surfaceId":"$P","pid":51319},"$DECOY":{"surfaceId":"OTHERPANE","pid":7}}}
+EOF
+in_cands() { session_candidates "$1" | grep -qxF -- "$2"; }
+fk() { ( REGISTRY="$FK/reg.json"; PROJECTS="$FK/projects"; unset SELFCYCLE_SESSION_ID CLAUDE_CODE_SESSION_ID; "$@" ); }
+check  "a fork resolves to the id whose transcript exists"   test "$(fk resolve_session "$P")" = "$ORIG"
+checkn "an older session from another process is not a candidate" fk in_cands "$P" "$OLD"
+checkn "another pane's newer transcript is never picked"     test "$(fk resolve_session "$P")" = "$DECOY"
+check  "doctor still sees the recorded id hosted by the pane" fk in_cands "$P" "$ORIG"
+touch -t 202601010300 "$FK/projects/-proj/$NEW.jsonl"            # a /clear-style new session starts writing
+check  "a newer transcript for the announced id wins"        test "$(fk resolve_session "$P")" = "$NEW"
+rm -f "$FK/projects/-proj/$NEW.jsonl" "$FK/projects/-proj/$ORIG.jsonl"
+check  "with no transcript at all, the announced id is reported" test "$(fk resolve_session "$P")" = "$NEW"
+check  "our own pane adds the id Claude Code exported"       test "$( ( REGISTRY="$FK/reg.json"; CMUX_SURFACE_ID=MINE CLAUDE_CODE_SESSION_ID=mine-1; session_candidates MINE ) )" = "mine-1"
+checkn "a pane we were pointed at does not"                  test -n "$( ( REGISTRY="$FK/reg.json"; CMUX_SURFACE_ID=MINE CLAUDE_CODE_SESSION_ID=mine-1; unset SELFCYCLE_SESSION_ID; session_candidates ELSEWHERE ) )"
+rm -rf "$FK"
 
 echo "== abort actually aborts =="
 # Releasing the lock was not cancelling: the watchdog never re-reads it, so the operator was told

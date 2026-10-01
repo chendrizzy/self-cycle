@@ -39,6 +39,11 @@ work: anything you do after this races the compaction.
   compacted over and over. Do not claim the session will compact. Common reasons: not running in a cmux pane, no working `cmux` binary,
   `jq` missing from PATH, an unwritable state directory, a cycle already armed for this surface, or the surface is a native (non-terminal) agent surface
   where keystroke injection is impossible.
+  A forked conversation no longer aborts with "cannot locate transcript". The pane may announce the
+  fork's new session id while the process keeps writing the original id's transcript, so the engine
+  checks every id the pane's process has announced (and the id Claude Code exports to the shell) and
+  uses the one whose transcript was written most recently. If it still aborts, the message lists
+  every candidate it tried.
 
 Nothing is refused for being too long. **The prompt is never typed.** It is written to a file at
 arm time, and what gets injected is a short fixed pointer (~290 chars) telling the session to read
@@ -120,9 +125,11 @@ If it still cannot deliver, it fires a `cmux notify` and flashes the pane. It ne
   - **queue** — `/compact` still has not run `SELFCYCLE_SENDNOW_AFTER_SECS` (default 60) after it was
     queued → press.
 
-  Presses alternate `ctrl+enter` and the chord `ctrl+x ctrl+s` (both bound to `chat:sendNow` in
-  2.1.284; some terminals deliver `ctrl+enter` as a newline, so the box is cleared before each chord),
-  spaced `SELFCYCLE_SENDNOW_AFTER_SECS` apart, at most `SELFCYCLE_SENDNOW_MAX` (default 4). Send-now
+  Every press is `ctrl+enter` (bound to `chat:sendNow` in 2.1.284). Measured in a scratch pane, cmux
+  sends it as a distinct sequence in both keyboard modes Claude Code may request (kitty
+  `\e[13;5u`, modifyOtherKeys `\e[27;5;13~`), never as a newline. The other binding, the chord
+  `ctrl+x ctrl+s`, is used only when cmux fails to send `ctrl+enter`, because under the kitty
+  protocol cmux emits no bytes for it at all. Presses are spaced `SELFCYCLE_SENDNOW_AFTER_SECS` apart, at most `SELFCYCLE_SENDNOW_MAX` (default 4). Send-now
   moves running tools to the background rather than cancelling the turn, and nothing is typed, so it
   can never produce a second `/compact`. This **does** interrupt the session's current turn — safe
   only because everything worth keeping was saved before the skill was armed. The continuation prompt

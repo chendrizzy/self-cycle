@@ -163,11 +163,41 @@ notify_fail() {
 }
 
 # ---- identity resolution -----------------------------------------------------------------------
+# Every session id that could be the one this pane's process is writing, one per line. The pane's
+# announced id alone is not enough: after a fork, Claude Code announced a NEW id in the pane 5s after
+# the original (same pid) but kept appending to the ORIGINAL id's transcript, and no file for the new
+# id ever existed (2026-10-01, arming aborted twice). So the candidates are the announced id, every
+# registry session on this pane under the same live pid, and -- only for our own pane, never one we
+# were pointed at -- the id Claude Code exports to our shell.
+session_candidates() {                    # session_candidates <surface> -> ids
+  local surf="$1"
+  [[ -f "$REGISTRY" ]] && jq -r --arg s "$surf" '
+    (.activeSessionsBySurface[$s].sessionId // empty) as $a
+    | ($a, ((.sessions // {})[$a].pid // empty) as $p
+           | (.sessions // {}) | to_entries[]
+           | select(.value.surfaceId == $s and .value.pid == $p) | .key)' "$REGISTRY" 2>/dev/null
+  [[ -n "${CLAUDE_CODE_SESSION_ID:-}" && "$surf" == "${CMUX_SURFACE_ID:-}" ]] && echo "$CLAUDE_CODE_SESSION_ID"
+  [[ -n "${SELFCYCLE_SESSION_ID:-}" ]] && echo "$SELFCYCLE_SESSION_ID"
+  return 0
+}
+
+# The candidate whose transcript was written most recently: that is the file the process is actually
+# appending to (a fork's phantom id has none; a fresh /clear's file is newer than the old one). A
+# manual override wins whenever its transcript exists. With no transcript for any candidate, return
+# the announced id so the caller's abort names what the registry claimed.
 resolve_session() {                       # resolve_session <surface> -> session id
-  local surf="$1" sid=""
-  [[ -f "$REGISTRY" ]] && sid="$(jq -r --arg s "$surf" '.activeSessionsBySurface[$s].sessionId // empty' "$REGISTRY" 2>/dev/null)"
-  if [[ -z "$sid" && -n "${SELFCYCLE_SESSION_ID:-}" ]]; then sid="$SELFCYCLE_SESSION_ID"; fi
-  printf '%s' "$sid"
+  local surf="$1" id f m best="" best_m=-1 first=""
+  if [[ -n "${SELFCYCLE_SESSION_ID:-}" && -n "$(resolve_transcript "$SELFCYCLE_SESSION_ID")" ]]; then
+    printf '%s' "$SELFCYCLE_SESSION_ID"; return
+  fi
+  while IFS= read -r id; do
+    [[ -z "$id" ]] && continue
+    [[ -z "$first" ]] && first="$id"
+    f="$(resolve_transcript "$id")"; [[ -z "$f" ]] && continue
+    m="$(stat -f %m "$f" 2>/dev/null || echo 0)"
+    (( m > best_m )) && { best="$id"; best_m="$m"; }
+  done < <(session_candidates "$surf")
+  printf '%s' "${best:-$first}"
 }
 
 resolve_transcript() {                    # resolve_transcript <session id> -> path
@@ -638,11 +668,12 @@ compact_effect_seen() {
 # deliver ctrl+enter as a plain newline. The box is cleared before the chord so such a stray newline
 # is not sent along with the queue.
 send_now() {
-  local surf="$1" n="$2"
-  if (( n % 2 == 1 )); then
-    cmuxr send-key --surface "$surf" ctrl+enter >/dev/null 2>&1 && return 0
-    log "WARN cmux could not send ctrl+enter; using the ctrl+x ctrl+s chord instead"
-  fi
+  local surf="$1"
+  # Measured in a scratch pane: cmux sends ctrl+enter as a distinct sequence in both keyboard modes
+  # Claude Code may request (kitty \e[13;5u, modifyOtherKeys \e[27;5;13~), but under the kitty
+  # protocol it emits NO bytes for ctrl+x / ctrl+s. So the chord is only a fallback for a failed send.
+  cmuxr send-key --surface "$surf" ctrl+enter >/dev/null 2>&1 && return 0
+  log "WARN cmux could not send ctrl+enter; using the ctrl+x ctrl+s chord instead"
   clear_input "$surf" >/dev/null
   cmuxr send-key --surface "$surf" ctrl+x >/dev/null 2>&1 \
     && cmuxr send-key --surface "$surf" ctrl+s >/dev/null 2>&1
@@ -721,7 +752,7 @@ submit_until_seen() {
         if [[ -n "$why" ]]; then
           pressed=$(( pressed + 1 )); next_press=$(( waited + SENDNOW_AFTER_SECS ))
           log "$label is blocked ($why); forcing the queue with send-now (press $pressed/$SENDNOW_MAX)"
-          send_now "$surf" "$pressed" || log "WARN send-now press $pressed could not be delivered to the pane"
+          send_now "$surf" || log "WARN send-now press $pressed could not be delivered to the pane"
         fi
       fi
       if saw_user_text "$f" "$off" "$needle"; then
@@ -999,7 +1030,7 @@ cmd_arm() {
     local n_dirs n_files
     n_dirs="$(find "$PROJECTS" -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' ')"
     n_files="$(find "$PROJECTS" -maxdepth 2 -name '*.jsonl' -type f 2>/dev/null | wc -l | tr -d ' ')"
-    echo "SELFCYCLE_ABORT cannot locate transcript for session $sid (searched $PROJECTS: root_exists=$([[ -d "$PROJECTS" ]] && echo yes || echo NO) project_dirs=$n_dirs transcripts=$n_files). Report this and STOP; do not retry." >&2
+    echo "SELFCYCLE_ABORT cannot locate transcript for session $sid (candidates: $(session_candidates "$surf" | sort -u | tr '\n' ' ')searched $PROJECTS: root_exists=$([[ -d "$PROJECTS" ]] && echo yes || echo NO) project_dirs=$n_dirs transcripts=$n_files). Report this and STOP; do not retry." >&2
     log "ABORT cannot locate transcript for $sid: root_exists=$([[ -d "$PROJECTS" ]] && echo yes || echo NO) project_dirs=$n_dirs transcripts=$n_files"
     return 1
   fi
@@ -1174,8 +1205,10 @@ cmd_doctor() {
     # announced "ORPHANED ... re-arming" and forked a watchdog that failed respawn on a surface
     # that no longer exists, then typed at nothing for BOX_WAIT_SECS. A vanished surface resolves
     # to the empty string and so retires here too.
+    # Membership, not equality: a forked pane announces an id that differs from the one we recorded
+    # while the same process keeps writing the recorded transcript.
     local live; live="$(resolve_session "$surf")"
-    if [[ "$live" != "$sid_env" ]]; then
+    if ! session_candidates "$surf" | grep -qxF -- "$sid_env"; then
       echo "STALE $surf: no longer hosts session $sid_env (now '${live:-gone}') — retiring envelope"
       rmdir "$STATE/$surf.lock" 2>/dev/null; rm -f "$env"; continue
     fi

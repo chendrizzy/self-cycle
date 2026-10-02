@@ -221,6 +221,18 @@ check  "detects a FAILED compaction"                saw_compact_error    "$FIX/c
 checkn "a failed compaction is not a decline"       saw_compact_declined "$FIX/cerr.jsonl" 0
 checkn "a failed compaction is not a summary"       saw_compact_summary  "$FIX/cerr.jsonl" 0
 checkn "a decline is not an error"                  saw_compact_error    "$FIX/declined.jsonl" 0
+# Real record from an interrupted compaction (2026-09-23).
+printf '%s\n' '{"type":"system","subtype":"local_command","content":"<local-command-stdout>Compaction canceled.</local-command-stdout>","level":"info"}' > "$FIX/ccancel.jsonl"
+check  "detects a CANCELED compaction"              saw_compact_canceled "$FIX/ccancel.jsonl" 0
+checkn "a cancel is not an error"                   saw_compact_error    "$FIX/ccancel.jsonl" 0
+checkn "a cancel is not a decline"                  saw_compact_declined "$FIX/ccancel.jsonl" 0
+checkn "a cancel before the cursor is ignored"      saw_compact_canceled "$FIX/ccancel.jsonl" "$(tx_size "$FIX/ccancel.jsonl")"
+check  "a cancel ends the wait for an effect (send-now stops)" compact_effect_seen "$FIX/ccancel.jsonl" 0
+# do_compact must end at once with compact-canceled and hand finish() that outcome.
+GOT="$( ( submit_until_seen() { return 0; }; finish() { printf '%s' "$6"; }; sleep() { :; }
+          log() { :; }; COMPACT_TIMEOUT=5; POLL=1
+          do_compact "$SURF" "$FIX/ccancel.jsonl" 0 "p" "n" "" ) )"
+check  "a canceled compaction ends as compact-canceled" test "$GOT" = "compact-canceled"
 checkn "no false compaction on plain traffic"       saw_compact_summary  "$FIX/neither.jsonl" 0
 checkn "no false decline on plain traffic"          saw_compact_declined "$FIX/neither.jsonl" 0
 checkn "no false compaction-error on plain traffic" saw_compact_error    "$FIX/neither.jsonl" 0
@@ -719,6 +731,12 @@ check  "it says to continue the work (works even if the read fails)" grep -qi 'c
 # only part of it. Under 400 chars keeps that to ~10 lines.
 check  "the pointer stays under 400 chars"         test "${#P_SHORT}" -lt 400
 check  "and is pure ASCII (no locale surprises)"   test -z "$(printf '%s' "$P_SHORT" | LC_ALL=C tr -d '\11\40-\176')"
+# After the operator cancels, the session is told to stop and ask, never to resume.
+P_CANCEL="$(build_pointer 'SELFCYCLE-COMPACT-1-2' "$PF" compact-canceled)"
+check  "a cancel tells the session to stop and ask"  grep -qi 'do not resume.*ask the user' <<<"$P_CANCEL"
+checkn "and never to continue the work"              grep -qi 'continue the outstanding work' <<<"$P_CANCEL"
+check  "it still carries the nonce for the oracle"   grep -qF '[self-cycle:SELFCYCLE-COMPACT-1-2]' <<<"$P_CANCEL"
+check  "and stays under 400 chars"                   test "${#P_CANCEL}" -lt 400
 check  "no length threshold survives in the engine" test -z "$(grep -c 'prompt_budget' selfcycle.sh 2>/dev/null | grep -v '^0$')"
 
 echo "== a diagnostic must never corrupt the log it writes to =="

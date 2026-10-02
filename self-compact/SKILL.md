@@ -63,12 +63,16 @@ appends to that one file.
 It runs detached (reparented to launchd), so it survives anything that happens to your turn.
 
 1. Clears the input box, types `/compact`, presses Enter.
-2. Waits for one of three **transcript** signals — not screen text:
+2. Waits for one of four **transcript** signals — not screen text:
    - a record with `isCompactSummary: true` → compacted
    - `<local-command-stdout>Not enough messages to compact.` → declined, which is a success
    - `<local-command-stderr>Error during compaction: ...` → failed, stop waiting immediately
+   - `<local-command-stdout>Compaction canceled.` → **you interrupted it**, stop waiting immediately
 3. Sends your continuation prompt **on every one of those paths, including failure**, so the session
-   is never left idle with no instruction.
+   is never left idle with no instruction. The one exception is a cancel: an interrupt is your
+   decision, so instead of the continuation the session is told *not* to resume and to ask you how
+   to proceed. The message names the saved continuation file, so "carry on" picks it up.
+   `/compact` is never typed a second time on any path.
 4. Confirms the prompt was actually consumed, in **two layers**:
    - **keystroke level** — it proves the payload **positively**: after typing, the box must *start
      with* the payload's opening characters; after Enter, it must no longer contain them. It never

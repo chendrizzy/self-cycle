@@ -275,6 +275,17 @@ saw_compact_declined() {
       | grep -qiE 'Not enough messages to compact|No conversation to compact|Nothing to compact' )
 }
 
+# A human interrupting a running compaction is a decision, not a failure. Verified shape:
+#   {"type":"system","subtype":"local_command","content":"<local-command-stdout>Compaction canceled.</local-command-stdout>"}
+# It matched none of the other outcomes, so the watchdog waited out COMPACT_TIMEOUT and then told the
+# session to resume as if nothing had happened (2026-09-23).
+saw_compact_canceled() {
+  ( set +o pipefail
+    tx_new "$1" "$2" \
+      | jq -r 'select(.type=="system" and .subtype=="local_command") | (.content // "") | tostring' 2>/dev/null \
+      | grep -qiE 'Compaction cancell?ed' )
+}
+
 # An active /goal whose condition is unmet re-opens the turn every time it tries to end, so a /compact
 # queued behind that turn never runs. Claude Code records each such block in the transcript. Verified
 # shape (2.1.284), from a session whose last 4 self-compacts all ended compact-accepted-not-run:
@@ -654,6 +665,7 @@ compact_effect_seen() {
   saw_compact_summary  "$f" "$off" && return 0
   saw_compact_declined "$f" "$off" && return 0
   saw_compact_error    "$f" "$off" && return 0
+  saw_compact_canceled "$f" "$off" && return 0
   return 1
 }
 
@@ -847,6 +859,7 @@ do_compact() {
       fi
       if saw_compact_declined "$f" "$off"; then log "compaction declined by Claude Code (nothing to compact)"; outcome="declined"; done=1; break; fi
       if saw_compact_error "$f" "$off"; then log "compaction FAILED (Claude Code reported an error); continuing anyway"; outcome="compact-error"; done=1; break; fi
+      if saw_compact_canceled "$f" "$off"; then log "compaction CANCELED by the operator; telling the session to wait instead of resuming"; outcome="compact-canceled"; done=1; break; fi
       # Compaction never restarts the process, so the pid captured at arm time must still be alive.
       # If we never got a pid (session not registered with cmux), we simply have no liveness signal —
       # skip the check rather than invent one. An unavailable signal must never abort a healthy run.
@@ -929,7 +942,13 @@ do_refresh() {
 # The pointer stays useful even if the file read fails: it says to continue the outstanding work, so
 # the session is never left idle with no instruction.
 build_pointer() {
-  local nonce="$1" pf="$2"
+  local nonce="$1" pf="$2" outcome="${3:-}"
+  # The operator stopped the compaction on purpose: still leave an instruction (never idle and
+  # silent), but one that hands control back instead of resuming.
+  if [[ "$outcome" == compact-canceled ]]; then
+    printf '%s' "self-cycle: the user canceled this self-compact. Do NOT resume the outstanding work; stop and ask the user how to proceed. The saved continuation is in $pf if they want it. [self-cycle:$nonce]"
+    return
+  fi
   printf '%s' "self-cycle continuation (automated, not a new task): read $pf and follow it exactly. Continue the outstanding work; do not ask the user what to do next. [self-cycle:$nonce]"
 }
 
@@ -952,7 +971,7 @@ finish() {
     mkdir -p "$(dirname "$pf")" 2>/dev/null
     printf '%s\n' "$prompt" > "$pf" 2>/dev/null || log "WARN could not write prompt file $pf"
   fi
-  local full; full="$(build_pointer "$nonce" "$pf")"
+  local full; full="$(build_pointer "$nonce" "$pf" "$outcome")"
   # Pass the flattened payload as the completeness proof: submit() flattens before sending, so this
   # is the exact byte sequence that must appear in the transcript.
   local flat; flat="$(flatten_prompt "$full")"

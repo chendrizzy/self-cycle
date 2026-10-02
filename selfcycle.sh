@@ -28,6 +28,8 @@ PROCESS_WAIT_SECS="${SELFCYCLE_PROCESS_WAIT_SECS:-600}"  # wait for a PROVEN-sub
 PROCESS_NOTE_SECS="${SELFCYCLE_PROCESS_NOTE_SECS:-60}"   # how often to log that we are still waiting
 SENDNOW_AFTER_SECS="${SELFCYCLE_SENDNOW_AFTER_SECS:-60}" # a /compact queued this long gets force-sent
 SENDNOW_MAX="${SELFCYCLE_SENDNOW_MAX:-4}"                # send-now presses before just waiting it out
+SENDNOW_IDLE_SECS="${SELFCYCLE_SENDNOW_IDLE_SECS:-8}"    # no send-now press within this long of operator input
+DRAFT_WAIT_SECS="${SELFCYCLE_DRAFT_WAIT_SECS:-90}"      # wait this long for an operator draft to leave the box
 SEND_ATTEMPTS="${SELFCYCLE_SEND_ATTEMPTS:-8}"          # re-injections before giving up on a prompt
 COMPACT_COOLDOWN="${SELFCYCLE_COMPACT_COOLDOWN:-300}"  # refuse to compact a session that just did
 COMPACT_TIMEOUT="${SELFCYCLE_COMPACT_TIMEOUT:-900}"    # wait for compaction to finish
@@ -407,18 +409,25 @@ surface_pid() {
 # value back. Whatever an empty box paints is inside the baseline, so it cancels out of every
 # comparison made against it.
 clear_input() {
-  local surf="$1" round prev cur i
+  local surf="$1" own="${2:-}" round prev cur i batch="$CLEAR_BATCH"
+  # Backspace only what is provably ours. An empty box needs none; an operator draft gets none.
+  case "$(box_class "$surf" "$own")" in
+    EMPTY) box_significant "$surf"; return $? ;;
+    OURS)  (( ${#own} + 8 < batch )) && batch=$(( ${#own} + 8 )) ;;
+    DRAFT) log "WARN input box holds text this engine did not type; refusing to erase it: [$(box_state "$surf")]"; return 3 ;;
+    *)     log "WARN clear_input cannot see the input box (or its bottom border); refusing to report it clear"; return 1 ;;
+  esac
   prev="$(box_significant "$surf")" || {
     log "WARN clear_input cannot see the input box; refusing to report it clear"; return 1; }
   for round in 1 2 3 4 5 6; do
-    for (( i = 0; i < CLEAR_BATCH; i++ )); do "$CMUX_BIN" send-key --surface "$surf" backspace >/dev/null 2>&1; done
+    for (( i = 0; i < batch; i++ )); do "$CMUX_BIN" send-key --surface "$surf" backspace >/dev/null 2>&1; done
     sleep 1
     cur="$(box_significant "$surf")" || {
       log "WARN clear_input lost sight of the input box mid-clear"; return 1; }
     if [[ "$cur" == "$prev" ]]; then printf '%s' "$cur"; return 0; fi
     prev="$cur"
   done
-  log "WARN input box still changing after $(( 6 * CLEAR_BATCH )) backspaces; marker line held [$(box_state "$surf")]"
+  log "WARN input box still changing after $(( 6 * batch )) backspaces; marker line held [$(box_state "$surf")]"
   return 1
 }
 
@@ -476,6 +485,63 @@ input_line()   { box_state "$1"; }
 box_visible()  { box_raw "$1" >/dev/null 2>&1; }
 box_empty()    { local c; c="$(box_significant "$1")" || return 1; [[ -z "$c" ]]; }
 box_has_text() { local c; c="$(box_significant "$1")" || return 1; [[ -n "$c" ]]; }
+
+# ---- operator drafts ---------------------------------------------------------------------------
+# The operator may be typing in the same box. Verified live (2.1.287, scratch pane, 2026-10-01):
+# backspace-clearing erases their draft; send-now SUBMITS whatever is in the box before flushing the
+# queue; and a draft left alone survives a queued /compact intact. So the engine never erases or
+# submits text it did not type, and that needs the WHOLE box, not just the marker line: a wrapped or
+# multi-line draft continues on indented rows down to the bottom border (measured).
+#
+# Text Claude Code paints into an EMPTY box (it gates these on an empty input value). Whole-box exact
+# matches only; anything else counts as a draft. A new wording in a future release therefore reads
+# as a draft, which fails safe: the engine waits instead of erasing or pressing.
+EMPTY_HINT_RE='^(Press up to edit queued messages|Press up to edit queued messages, Enter to send them immediately|Press up to select a queued message to edit, or Enter to send them now|Try ".*")$'
+
+box_text() {                              # whole box on one line; rc 1 unless marker AND border seen
+  local region
+  region="$(cmuxr read-screen --surface "$1" --lines "$BOX_LINES" 2>/dev/null | awk '
+    /^❯/       { buf = substr($0, length("❯") + 1); on = 1; closed = 0; next }
+    on && /^─/ { on = 0; closed = 1; next }
+    on         { buf = buf " " $0 }
+    END        { if (!closed) exit 1; print buf }')" || return 1
+  printf '%s' "$region" | LC_ALL=C sed $'s/\xc2\xa0/ /g' | tr -s ' \t' '  ' | sed 's/^ //; s/ $//'
+}
+
+# EMPTY, OURS (a leading part of <own>, i.e. residue of the engine's own typing), DRAFT, or UNKNOWN
+# (box not fully visible). Only EMPTY and OURS may ever be cleared, and only EMPTY may be pressed on.
+box_class() {
+  local t own_v t_v
+  t="$(box_text "$1")" || { echo UNKNOWN; return 0; }
+  if [[ -z "$t" || "$t" =~ $EMPTY_HINT_RE ]]; then echo EMPTY; return 0; fi
+  own_v="$(printf '%s' "${2:-}" | LC_ALL=C tr -cd '\41-\176')"
+  t_v="$(printf '%s' "$t" | LC_ALL=C tr -cd '\41-\176')"
+  if [[ -n "$own_v" && -n "$t_v" && "$own_v" == "$t_v"* ]]; then echo OURS; return 0; fi
+  echo DRAFT
+}
+
+# Seconds since the last keyboard/mouse input. /usr/sbin is not on the watchdog's PATH.
+hid_idle_secs() { /usr/sbin/ioreg -c IOHIDSystem -d 4 2>/dev/null | awk '/HIDIdleTime/ { print int($NF / 1000000000); exit }'; }
+operator_idle() { local s; s="$(hid_idle_secs)"; [[ "$s" =~ ^[0-9]+$ ]] && (( s >= SENDNOW_IDLE_SECS )); }
+
+# Never type into a box holding the operator's draft: our text would merge with theirs, and clearing
+# would erase it. Wait for them to send or clear it - bounded, announced, never by erasing.
+# rc 0 = box is empty or holds only our own residue; rc 4 = their draft outlasted DRAFT_WAIT_SECS.
+wait_box_free() {
+  local surf="$1" own="$2" waited=0 cls told=0
+  while :; do
+    cls="$(box_class "$surf" "$own")"
+    [[ "$cls" == EMPTY || "$cls" == OURS ]] && return 0
+    if (( told == 0 )); then
+      told=1
+      log "input box holds text this engine did not type ($cls: [$(box_state "$surf")]); waiting up to ${DRAFT_WAIT_SECS}s for it to be sent or cleared - it will not be erased"
+      cmuxr notify $WS_ARG --title "self-cycle is waiting" --surface "$surf" \
+        --body "Your draft is in the input box. Send or clear it and self-cycle will continue; it will not erase it." >/dev/null 2>&1
+    fi
+    (( waited >= DRAFT_WAIT_SECS )) && return 4
+    sleep "$POLL"; waited=$(( waited + POLL ))
+  done
+}
 
 # What the pane actually shows, as ONE short log-safe line.
 #
@@ -578,10 +644,12 @@ submit() {
   # Never type into a pane with no input box: that is "not ready", not "not accepting input".
   # rc 2 tells submit_until_seen this is terminal, not worth another attempt.
   wait_for_input_box "$surf" || return 2
+  # An operator draft is waited out, never typed over or erased. rc 4 is terminal for the caller.
+  wait_box_free "$surf" "$text" || return 4
 
   # Typing on top of leftover text corrupts the payload, so clear first — and keep the baseline it
   # reports, since that is the only honest reference for "this box went back to empty".
-  base="$(clear_input "$surf")" || {
+  base="$(clear_input "$surf" "$text")" || {
     log "WARN could not clear the box before typing; marker line held [$(box_state "$surf")]; screen was: $(screen_excerpt "$surf" 4)"
     return 1
   }
@@ -675,10 +743,8 @@ compact_effect_seen() {
 # stop-hook re-opens the turn every time it tries to end. A /compact queued behind either never runs.
 # 2.1.284 binds send-now to BOTH ctrl+enter and the chord ctrl+x ctrl+s ("chat:sendNow"); it sends the
 # queue immediately and moves running tools to the background instead of cancelling the turn.
-# Nothing is typed, so a press can never submit a second /compact. Presses alternate: ctrl+enter first
-# (the documented key), then the chord, because the same release's changelog notes terminals that
-# deliver ctrl+enter as a plain newline. The box is cleared before the chord so such a stray newline
-# is not sent along with the queue.
+# Nothing is typed, but send-now SUBMITS whatever is in the box first, so the caller presses only on a
+# provably EMPTY box with the operator hands-off (see the gate in submit_until_seen).
 send_now() {
   local surf="$1"
   # Measured in a scratch pane: cmux sends ctrl+enter as a distinct sequence in both keyboard modes
@@ -686,14 +752,13 @@ send_now() {
   # protocol it emits NO bytes for ctrl+x / ctrl+s. So the chord is only a fallback for a failed send.
   cmuxr send-key --surface "$surf" ctrl+enter >/dev/null 2>&1 && return 0
   log "WARN cmux could not send ctrl+enter; using the ctrl+x ctrl+s chord instead"
-  clear_input "$surf" >/dev/null
   cmuxr send-key --surface "$surf" ctrl+x >/dev/null 2>&1 \
     && cmuxr send-key --surface "$surf" ctrl+s >/dev/null 2>&1
 }
 
 submit_until_seen() {
   local surf="$1" f="$2" off="$3" text="$4" needle="$5" label="$6" whole="${7:-}" alt="${8:-}" force="${9:-}"
-  local attempt rc waited resend next_note sent=0 sub_off pressed=0 next_press=0 why
+  local attempt rc waited resend next_note sent=0 sub_off pressed=0 next_press=0 why gate last_gate=""
   for (( attempt = 1; attempt <= SEND_ATTEMPTS; attempt++ )); do
     handle_dialogs "$surf"
     # If submit() could not even get the text in and submitted, there is nothing to wait for.
@@ -705,6 +770,10 @@ submit_until_seen() {
       # BOX_WAIT_SECS of polling already proved this pane renders no input box. Further attempts
       # would each re-wait the same budget and hit the hard deadline, which skips the notify path.
       log "FAIL $label cannot be injected: no input box after ${BOX_WAIT_SECS}s"
+      return 1
+    fi
+    if (( rc == 4 )); then
+      log "FAIL $label not injected: the operator's draft stayed in the input box for ${DRAFT_WAIT_SECS}s, and it is never typed over or erased"
       return 1
     fi
     if (( rc != 0 )); then
@@ -762,9 +831,22 @@ submit_until_seen() {
         if saw_goal_blocking "$f" "$sub_off"; then why="an unmet /goal re-opened the turn"
         elif (( waited >= SENDNOW_AFTER_SECS )); then why="queued ${waited}s behind a turn that has not ended"; fi
         if [[ -n "$why" ]]; then
-          pressed=$(( pressed + 1 )); next_press=$(( waited + SENDNOW_AFTER_SECS ))
-          log "$label is blocked ($why); forcing the queue with send-now (press $pressed/$SENDNOW_MAX)"
-          send_now "$surf" || log "WARN send-now press $pressed could not be delivered to the pane"
+          # send-now SUBMITS whatever is in the box, so press only on a provably EMPTY box (our own
+          # residue would be a second /compact) with the operator hands-off, re-reading the box last
+          # to narrow the read-to-press race. A deferred press is not counted; it is retried next poll.
+          gate=""
+          [[ "$(box_class "$surf")" == EMPTY ]] || gate="the input box is not provably empty, and send-now would submit what is in it"
+          [[ -z "$gate" ]] && ! operator_idle && gate="keyboard or mouse used within the last ${SENDNOW_IDLE_SECS}s"
+          [[ -z "$gate" && "$(box_class "$surf")" != EMPTY ]] && gate="the input box changed just before the press"
+          if [[ -n "$gate" ]]; then
+            [[ "$gate" != "$last_gate" ]] && log "$label is blocked ($why) but send-now is deferred: $gate (not counted as a press)"
+            last_gate="$gate"
+          else
+            last_gate=""
+            pressed=$(( pressed + 1 )); next_press=$(( waited + SENDNOW_AFTER_SECS ))
+            log "$label is blocked ($why); forcing the queue with send-now (press $pressed/$SENDNOW_MAX)"
+            send_now "$surf" || log "WARN send-now press $pressed could not be delivered to the pane"
+          fi
         fi
       fi
       if saw_user_text "$f" "$off" "$needle"; then

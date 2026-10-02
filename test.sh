@@ -385,9 +385,14 @@ checkn "a goal block before the cursor is ignored"   saw_goal_blocking "$FIX/goa
 
 # Drive submit_until_seen's wait loop with every pane effect stubbed. submit() "succeeds" (the payload
 # left the box, i.e. it is queued); KEYS records every key the loop sends; TYPED counts text sends.
-SAVED_FNS="$(declare -f cmuxr submit clear_input 2>/dev/null)"
+SAVED_FNS="$(declare -f cmuxr submit clear_input operator_idle 2>/dev/null)"
 SAVED_VARS="POLL=$POLL PROCESS_WAIT_SECS=$PROCESS_WAIT_SECS SENDNOW_AFTER_SECS=$SENDNOW_AFTER_SECS SENDNOW_MAX=$SENDNOW_MAX PROCESS_NOTE_SECS=$PROCESS_NOTE_SECS"
-KEYS=""; TYPED=0; FAKE_SCREEN=""
+# Screens captured from a live 2.1.287 pane (NBSP after the marker, full-width borders).
+NB="$(printf '\302\240')"; BORDER='────────────────────'
+EMPTY_SCREEN="$(printf '%s\n' "$BORDER" "❯${NB}Press up to edit queued messages" "$BORDER" '  status line')"
+DRAFT_SCREEN="$(printf '%s\n' "$BORDER" "❯${NB}half-written operator message" '  second line of it' "$BORDER" '  status line')"
+KEYS=""; TYPED=0; FAKE_SCREEN="$EMPTY_SCREEN"
+IDLE=1; operator_idle() { (( IDLE )); }
 cmuxr() {
   case "$1" in
     send-key) KEYS="$KEYS ${4:-}" ;;
@@ -440,6 +445,31 @@ LOG="$FIX/sendnow-off.log"; : > "$LOG"; KEYS=""
 submit_until_seen "$SURF" "$FIX/neither.jsonl" 0 "hello" "NEEDLE-ABSENT" "continuation-prompt" "" "" ""
 check  "without the force flag nothing is pressed"      test -z "$KEYS"
 
+# An operator draft in the box: send-now would SUBMIT it (verified live), so no press, ever.
+LOG="$FIX/sendnow-draft.log"; : > "$LOG"; KEYS=""; FAKE_SCREEN="$DRAFT_SCREEN"
+submit_until_seen "$SURF" "$FIX/neither.jsonl" 0 "/compact" "/compact" "compact-command" "" never_ran sendnow; rc=$?
+check  "a draft in the box blocks every send-now press"   test -z "$KEYS"
+check  "the log says why the press was deferred"           grep -q 'send-now is deferred: the input box is not provably empty' "$LOG"
+check  "and says it once, not every poll"                  test "$(grep -c 'send-now is deferred' "$LOG")" -eq 1
+check  "the /compact still ends accepted-not-run (rc 3)"   test "$rc" -eq 3
+
+# The operator using the keyboard or mouse: defer, and do not spend the press budget on it.
+LOG="$FIX/sendnow-busy.log"; : > "$LOG"; KEYS=""; FAKE_SCREEN="$EMPTY_SCREEN"; IDLE=0
+submit_until_seen "$SURF" "$FIX/neither.jsonl" 0 "/compact" "/compact" "compact-command" "" never_ran sendnow
+check  "an active operator defers send-now"                test -z "$KEYS"
+check  "and the log names the keyboard or mouse"           grep -q 'keyboard or mouse used' "$LOG"
+IDLE=1
+
+# A deferred press is not counted: once the draft is gone, presses still happen.
+LOG="$FIX/sendnow-later.log"; : > "$LOG"; KEYS=""; : > "$FIX/reads"
+# box_class reads the screen inside $(...), a subshell, so the read counter lives in a file.
+cmuxr() { case "$1" in send-key) KEYS="$KEYS ${4:-}" ;; read-screen) echo >> "$FIX/reads"
+  if (( $(wc -l < "$FIX/reads") <= 6 )); then printf '%s' "$DRAFT_SCREEN"; else printf '%s' "$EMPTY_SCREEN"; fi ;; esac; return 0; }
+submit_until_seen "$SURF" "$FIX/neither.jsonl" 0 "/compact" "/compact" "compact-command" "" never_ran sendnow
+check  "presses resume once the draft is sent or cleared"  test -n "$KEYS"
+case "$(grep -m1 'forcing the queue' "$LOG")" in (*"press 1/3"*) ok "and the deferred polls did not use up the budget";; (*) bad "and the deferred polls did not use up the budget";; esac
+cmuxr() { case "$1" in send-key) KEYS="$KEYS ${4:-}" ;; send) TYPED=$((TYPED+1)) ;; read-screen) printf '%s' "$FAKE_SCREEN" ;; esac; return 0; }
+
 # The chord is only a fallback: used when cmux cannot send ctrl+enter at all.
 KEYS=""
 cmuxr() { case "$1" in send-key) [[ "${4:-}" == ctrl+enter ]] && return 1; KEYS="$KEYS ${4:-}" ;; esac; return 0; }
@@ -449,6 +479,54 @@ check  "a failed ctrl+enter falls back to the chord"    test "$KEYS" = " ctrl+x 
 unset -f cmuxr submit clear_input sleep never_ran goal_fires ran_on_third
 eval "$SAVED_FNS"; eval "$SAVED_VARS"
 rm -f "$FIX/sn.jsonl" "$FIX/sn.fired"
+
+echo "== an operator draft is never typed over, erased or submitted =="
+# Live probe 2026-10-01 (2.1.287): backspacing erased a draft, send-now submitted one, and a draft left
+# alone survived a queued /compact intact. Screens below copy the live renderings.
+REAL_CMUXR_D="$(declare -f cmuxr)"; SAVE_DW="$DRAFT_WAIT_SECS"; SAVE_CMUXBIN="$CMUX_BIN"
+NB="$(printf '\302\240')"; BORDER='────────────────────'
+SCR=""; cmuxr() { case "$1" in read-screen) printf '%s' "$SCR" ;; esac; return 0; }
+cls() { SCR="$(printf '%s\n' 'output above' "$BORDER" "$@" "$BORDER" '  status line')"; box_class "$SURF" "${OWN:-}"; }
+OWN=""
+check  "a bare NBSP box is EMPTY"                    test "$(cls "❯${NB}")" = EMPTY
+check  "the queued-messages hint is EMPTY"           test "$(cls "❯${NB}Press up to edit queued messages")" = EMPTY
+check  "a one-line draft is a DRAFT"                 test "$(cls "❯${NB}single line draft here")" = DRAFT
+check  "a draft on a continuation row is a DRAFT"    test "$(cls "❯${NB}" '  second line of a draft')" = DRAFT
+check  "a hint plus more text is a DRAFT"            test "$(cls "❯${NB}Press up to edit queued messages" '  x')" = DRAFT
+OWN="/compact"
+check  "our own partial typing is OURS"              test "$(cls "❯${NB}/comp")" = OURS
+check  "our own full payload is OURS"                test "$(cls "❯${NB}/compact")" = OURS
+check  "text ahead of our payload is a DRAFT"        test "$(cls "❯${NB}JUNK/compact")" = DRAFT
+OWN=""
+SCR="$(printf '%s\n' "$BORDER" "❯${NB}a draft taller than the read")"
+check  "a box with no bottom border is UNKNOWN"      test "$(box_class "$SURF")" = UNKNOWN
+
+# submit() waits out a draft (bounded) and touches nothing.
+BOXNOW="❯${NB}my unsent thought"; KEYN=0; SENDS=0; LOG="$FIX/draftwait.log"; : > "$LOG"
+cmuxr() { case "$1" in read-screen) printf '%s\n' "$BORDER" "$BOXNOW" "$BORDER" ;; send) SENDS=$((SENDS+1)) ;; send-key) KEYN=$((KEYN+1)) ;; esac; return 0; }
+CMUX_BIN="$FIX/fakecmux-d.sh"; printf '%s\n' '#!/bin/sh' 'echo x >> "$0.keys"' 'exit 0' > "$CMUX_BIN"; chmod +x "$CMUX_BIN"; rm -f "$CMUX_BIN.keys"
+DRAFT_WAIT_SECS=0; submit "$SURF" "/compact"; rc=$?
+check  "submit gives up on a draft with rc 4"        test "$rc" -eq 4
+check  "it typed nothing"                            test "$SENDS" -eq 0
+check  "and pressed no key, not even a backspace"    test "$KEYN" -eq 0 -a ! -f "$CMUX_BIN.keys"
+check  "and announced that it is waiting"           grep -q 'waiting up to 0s for it to be sent or cleared' "$LOG"
+DRAFT_WAIT_SECS="$SAVE_DW"
+
+# Our own residue (an interrupted earlier type) is still cleared, with a bounded number of backspaces.
+BOXNOW="❯${NB}/comp"; rm -f "$CMUX_BIN.keys"
+printf '%s\n' '#!/bin/sh' 'echo x >> "$0.keys"' 'exit 0' > "$CMUX_BIN"
+cmuxr() { case "$1" in read-screen) printf '%s\n' "$BORDER" "$BOXNOW" "$BORDER" ;; esac; return 0; }
+clear_input "$SURF" "/compact" >/dev/null; rc=$?
+check  "clear_input clears residue of our own typing" test -f "$CMUX_BIN.keys"
+check  "with at most len+8 backspaces per round"     test "$(wc -l < "$CMUX_BIN.keys")" -le $(( (8 + 8) * 6 ))
+BOXNOW="❯${NB}"; rm -f "$CMUX_BIN.keys"
+clear_input "$SURF" "/compact" >/dev/null
+check  "an EMPTY box gets no backspaces at all"      test ! -f "$CMUX_BIN.keys"
+BOXNOW="❯${NB}someone else's words"
+clear_input "$SURF" "/compact" >/dev/null; rc=$?
+check  "clear_input refuses an operator draft (rc 3)" test "$rc" -eq 3
+check  "and sends it no backspaces"                  test ! -f "$CMUX_BIN.keys"
+CMUX_BIN="$SAVE_CMUXBIN"; eval "$REAL_CMUXR_D"; unset -f cls
 
 echo "== a forked pane resolves to the transcript its process is writing =="
 # 2026-10-01: after a fork the pane announced NEW (same pid) 5s after ORIG, but the process kept
@@ -687,7 +765,7 @@ CMUX_BIN="$FIX/fakecmux2.sh"; printf '%s\n' '#!/bin/sh' 'exit 0' > "$CMUX_BIN"; 
 LOG="$FIX/clear.log"; : > "$LOG"
 checkn "clear_input fails when it cannot see the box" clear_input "$SURF"
 check  "and says so in the log"                       grep -q 'cannot see the input box' "$LOG"
-TALL_SCREEN="$(printf 'some output\n❯ \n')"
+TALL_SCREEN="$(printf 'some output\n❯ \n──────────\n')"
 check  "clear_input succeeds on a visibly empty box"  clear_input "$SURF"
 
 eval "$REAL_CMUXR3"; BOX_LINES=300
@@ -787,7 +865,7 @@ HINT='❯ Press up to edit queued messages'
 BOXNOW="$HINT"; SENDS=0
 cmuxr() {
   case "$1" in
-    read-screen) printf '%s\n' 'chrome above the box' "$BOXNOW" ;;
+    read-screen) printf '%s\n' 'chrome above the box' "$BOXNOW" '──────────' ;;
     send)        SENDS=$((SENDS+1)); BOXNOW='❯ /compact' ;;
     send-key)    BOXNOW="$HINT" ;;   # Enter submits, so the box returns to empty-with-hint
   esac
@@ -811,7 +889,7 @@ checkn "with no dropped-Enter warning"                  grep -q 'Enter did not c
 BOXNOW="$HINT"; SENDS=0; : > "$LOG"
 cmuxr() {
   case "$1" in
-    read-screen) printf '%s\n' 'chrome above the box' "$BOXNOW" ;;
+    read-screen) printf '%s\n' 'chrome above the box' "$BOXNOW" '──────────' ;;
     send)        SENDS=$((SENDS+1)); BOXNOW='❯ /compact' ;;
     send-key)    : ;;                # Enter goes nowhere at all
   esac
@@ -858,15 +936,19 @@ CMUX_BIN="$FIX/fakecmux4.sh"; printf '%s\n' '#!/bin/sh' 'exit 0' > "$CMUX_BIN"; 
 BOXNOW='❯ JUNK-LEFTOVER'; ENTERS=0; LOG="$FIX/residue.log"; : > "$LOG"
 cmuxr() {
   case "$1" in
-    read-screen) printf '%s\n' 'chrome' "$BOXNOW" ;;
+    read-screen) printf '%s\n' 'chrome' "$BOXNOW" '──────────' ;;
     send)        BOXNOW="$BOXNOW$4" ;;         # typing APPENDS, as a real box does
     send-key)    ENTERS=$((ENTERS+1)) ;;
   esac
   return 0
 }
+# Text the engine did not type may be the operator's draft: it is never typed over or erased now.
+SAVE_DW="$DRAFT_WAIT_SECS"; DRAFT_WAIT_SECS=0
 checkn "submit refuses a box with residue ahead of the payload" submit "$SURF" "/compact"
-check  "and pressed Enter zero times"                          test "$ENTERS" -eq 0
-check  "and said the box holds something else"                 grep -q 'other than our payload' "$LOG"
+check  "and pressed no key at all (no Enter, no backspace)"    test "$ENTERS" -eq 0
+check  "and left that text exactly as it was"                  test "$BOXNOW" = '❯ JUNK-LEFTOVER'
+check  "and said the box holds text it did not type"           grep -q 'did not type' "$LOG"
+DRAFT_WAIT_SECS="$SAVE_DW"
 
 # F2: an UNREADABLE box is not an empty one. Folding them together fired five blind Enters at a
 # tool-permission dialog whose selected option is "1. Yes" - the one thing this engine must never
@@ -875,7 +957,7 @@ BOXNOW='❯ '; ENTERS=0; VANISH=0; LOG="$FIX/vanish.log"; : > "$LOG"
 cmuxr() {
   case "$1" in
     read-screen) if [ "$VANISH" = 1 ]; then printf '%s\n' 'Do you want to proceed?' '  1. Yes'
-                 else printf '%s\n' 'chrome' "$BOXNOW"; fi ;;
+                 else printf '%s\n' 'chrome' "$BOXNOW" '──────────'; fi ;;
     send)        VANISH=1 ;;                   # a dialog replaces the box mid-settle
     send-key)    ENTERS=$((ENTERS+1)) ;;
   esac
@@ -891,7 +973,7 @@ check  "and said it lost sight of the box"                     grep -q 'lost sig
 BOXNOW='❯ '; ENTERS=0; LOG="$FIX/repaint.log"; : > "$LOG"
 cmuxr() {
   case "$1" in
-    read-screen) printf '%s\n' 'chrome' "$BOXNOW" ;;
+    read-screen) printf '%s\n' 'chrome' "$BOXNOW" '──────────' ;;
     send)        BOXNOW="$BOXNOW$4" ;;
     send-key)    ENTERS=$((ENTERS+1)); BOXNOW="$BOXNOW~" ;;   # repaints, payload still present
   esac
@@ -904,7 +986,7 @@ check  "so it kept re-pressing Enter"                          test "$ENTERS" -e
 BOXNOW='❯ '; ENTERS=0; LOG="$FIX/good.log"; : > "$LOG"
 cmuxr() {
   case "$1" in
-    read-screen) printf '%s\n' 'chrome' "$BOXNOW" ;;
+    read-screen) printf '%s\n' 'chrome' "$BOXNOW" '──────────' ;;
     send)        BOXNOW="$BOXNOW$4" ;;
     send-key)    ENTERS=$((ENTERS+1)); BOXNOW='❯ Press up to edit queued messages' ;;
   esac

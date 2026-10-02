@@ -133,11 +133,24 @@ If it still cannot deliver, it fires a `cmux notify` and flashes the pane. It ne
   sends it as a distinct sequence in both keyboard modes Claude Code may request (kitty
   `\e[13;5u`, modifyOtherKeys `\e[27;5;13~`), never as a newline. The other binding, the chord
   `ctrl+x ctrl+s`, is used only when cmux fails to send `ctrl+enter`, because under the kitty
-  protocol cmux emits no bytes for it at all. Presses are spaced `SELFCYCLE_SENDNOW_AFTER_SECS` apart, at most `SELFCYCLE_SENDNOW_MAX` (default 4). Send-now
+  protocol cmux emits no bytes for it at all. **A press happens only on a provably empty box with you
+  hands-off:** send-now *submits whatever is in the box* before flushing the queue (verified live), so
+  if your draft is there, or the keyboard/mouse was used within `SELFCYCLE_SENDNOW_IDLE_SECS`
+  (default 8, read from macOS `HIDIdleTime`), the press is deferred, logged once, and not counted.
+  Presses are spaced `SELFCYCLE_SENDNOW_AFTER_SECS` apart, at most `SELFCYCLE_SENDNOW_MAX` (default 4). Send-now
   moves running tools to the background rather than cancelling the turn, and nothing is typed, so it
   can never produce a second `/compact`. This **does** interrupt the session's current turn — safe
   only because everything worth keeping was saved before the skill was armed. The continuation prompt
   is not forced: it is delivered mid-turn as an ordinary queued message.
+- **Your draft is never typed over, erased, or submitted.** Before typing `/compact` or the
+  continuation, the watchdog reads the whole input box (the `❯` row through the bottom border, so
+  wrapped and multi-line drafts count). It backspaces only an empty box or the leftovers of its own
+  typing. If the box holds anything else, it notifies you and waits up to `SELFCYCLE_DRAFT_WAIT_SECS`
+  (default 90) for you to send or clear it, then gives up that step rather than touch your text.
+  An untouched draft survives compaction in place (verified live), so nothing needs restoring. Any
+  box it cannot fully see, or hint text it does not know, counts as a draft. That fails safe.
+  Remaining gap: reading the box and pressing a key are two separate calls, so a keystroke landing
+  in that instant is not covered. The idle check makes it very unlikely, not impossible.
 - Every `cmux` call retries 4x with backoff, because socket writes can transiently fail.
 - A hard 30-minute deadline kills the watchdog, **announcing itself in the log and by notify first**
   so a death-by-cap is never mistaken for the machine sleeping; a lock stops two cycles racing.

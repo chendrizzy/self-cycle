@@ -41,7 +41,7 @@ else
 fi
 rm -rf "$HIDE_BIN"
 OUT="$(env -u CMUX_SURFACE_ID -u SELFCYCLE_SURFACE bash "$ENGINE" compact 2>&1)" || true
-case "$OUT" in (*"no CMUX_SURFACE_ID"*|*"no working cmux"*) ok "with jq present, compact names a missing pane or cmux, not jq";; (*) bad "with jq present, compact names a missing pane or cmux, not jq";; esac
+case "$OUT" in (*"no CMUX_SURFACE_ID"*|*"no working cmux"*|*"cmux Next could not map"*) ok "with jq present, compact names a missing pane or cmux, not jq";; (*) bad "with jq present, compact names a missing pane or cmux, not jq";; esac
 case "$OUT" in (*"jq not found"*) bad "with jq present, compact does not claim jq is missing";; (*) ok "with jq present, compact does not claim jq is missing";; esac
 
 echo "== transcript root follows the host config dir (source-level) =="
@@ -715,8 +715,8 @@ echo "== a missing-transcript abort must record what it saw =="
 # entry. The counts tell them apart; an empty root with a live root is the discriminator.
 if [[ -d "$PROJECTS" ]]; then
   check  "the projects root is reachable right now"  test -d "$PROJECTS"
-  NDIRS="$(find "$PROJECTS" -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' ')"
-  NFILES="$(find "$PROJECTS" -maxdepth 2 -name '*.jsonl' -type f 2>/dev/null | wc -l | tr -d ' ')"
+  NDIRS="$(find "$PROJECTS/" -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' ')"
+  NFILES="$(find "$PROJECTS/" -maxdepth 2 -name '*.jsonl' -type f 2>/dev/null | wc -l | tr -d ' ')"
   check  "it counts at least one project dir"        test "$NDIRS" -ge 1
   check  "and at least one transcript"               test "$NFILES" -ge 1
 else
@@ -1023,6 +1023,25 @@ check  "CLEAR_BATCH=0 is refused"                              test "$(probe_bat
 check  "a non-numeric CLEAR_BATCH is refused"                  test "$(probe_batch abc)" = "200"
 check  "an empty CLEAR_BATCH falls back"                       test "$(probe_batch '')" = "200"
 check  "but a real value is honoured"                          test "$(probe_batch 50)" = "50"
+
+# --- delivery proof reads PROMPT records only (24 Nov 2026: a busy session took the continuation
+# mid-turn, logged as a queued_command attachment, while the compact summary quoted the nonce; the
+# engine read "nonce present, body incomplete" and typed the prompt again).
+MT_NONCE="SELFCYCLE-COMPACT-TEST-777"
+MT_WHOLE="self-cycle continuation: read /x/p.txt and follow it. [self-cycle:$MT_NONCE]"
+MT_SUM="$(printf '{"type":"user","isCompactSummary":true,"message":{"content":"Summary: armed with nonce %s"}}' "$MT_NONCE")"
+MT_TOOL="$(printf '{"type":"user","message":{"content":[{"type":"tool_result","content":"ARMED nonce=%s"}]}}' "$MT_NONCE")"
+MT_ATT="$(printf '{"type":"attachment","attachment":{"type":"queued_command","prompt":"%s"}}' "$MT_WHOLE")"
+MT_ASSIST='{"type":"assistant","message":{"content":[{"type":"text","text":"working"}]}}'
+printf '%s\n' "$MT_SUM" "$MT_TOOL" "$MT_ASSIST"           > "$FIX/mention-only.jsonl"
+printf '%s\n' "$MT_SUM" "$MT_TOOL" "$MT_ATT" "$MT_ASSIST" > "$FIX/midturn.jsonl"
+printf '%s\n' "$MT_SUM" "$MT_ATT"                         > "$FIX/midturn-idle.jsonl"
+checkn "a summary or tool output that quotes the nonce is not a delivery" saw_user_text "$FIX/mention-only.jsonl" 0 "$MT_NONCE"
+check  "a mid-turn hand-over record is a delivery (nonce)"               saw_user_text "$FIX/midturn.jsonl" 0 "$MT_NONCE"
+check  "a mid-turn hand-over record is a delivery (whole payload)"       saw_user_text "$FIX/midturn.jsonl" 0 "$MT_WHOLE"
+checkn "work anchor: an assistant after a mere mention does not count"   saw_assistant_after_text "$FIX/mention-only.jsonl" 0 "$MT_NONCE"
+check  "work anchor: an assistant after a mid-turn hand-over counts"     saw_assistant_after_text "$FIX/midturn.jsonl" 0 "$MT_NONCE"
+checkn "work anchor: a hand-over with no assistant after it does not"    saw_assistant_after_text "$FIX/midturn-idle.jsonl" 0 "$MT_NONCE"
 
 echo
 echo "RESULT pass=$PASS fail=$FAIL"

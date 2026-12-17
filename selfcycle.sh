@@ -99,16 +99,49 @@ take_lock() {
 # no surface), rather than trusting that a path exists.
 resolve_cmux() {
   local c
-  for c in "${SELFCYCLE_CMUX_BIN:-}" "$(command -v cmux 2>/dev/null)" \
-           /opt/homebrew/bin/cmux /usr/local/bin/cmux \
+  # cmux 2 installs its supported CLI inside the app bundle.  A Volta shim named
+  # `cmux` may still be earlier on PATH and is an unrelated 0.1 program, so never
+  # let it win over the active app CLI.
+  for c in "${SELFCYCLE_CMUX_BIN:-}" \
            /Applications/cmux.app/Contents/Resources/bin/cmux \
+           /opt/homebrew/bin/cmux /usr/local/bin/cmux \
+           "$(command -v cmux 2>/dev/null)" \
            "$HOME/Applications/cmux.app/Contents/Resources/bin/cmux"; do
     [[ -n "$c" && -x "$c" ]] || continue
-    [[ "$("$c" ping 2>/dev/null)" == "PONG" ]] && { printf '%s' "$c"; return 0; }
+    # Classic printed the literal PONG; Next prints a structured ping table.  The
+    # command exit code is the stable contract for both, while an unrelated 0.1
+    # cmux shim exits nonzero for this subcommand.
+    "$c" ping >/dev/null 2>&1 && { printf '%s' "$c"; return 0; }
   done
   return 1
 }
+
+# cmux Next deliberately does not expose Classic's surface/keystroke protocol to
+# managed coding-agent terminals.  Its stable supported boundary is an agent-aware
+# terminal send addressed by term_… .
+cmux_is_next() {
+  "$CMUX_BIN" version --json 2>/dev/null | jq -e '.app.classic == false' >/dev/null 2>&1
+}
+
+# A Next Claude terminal does not export CMUX_* into its child process.  At arm
+# time this script is a descendant of the Claude process, however, and Next exposes
+# that process as a direct child of exactly one agent terminal.  Resolve the stable
+# terminal id then carry it into the detached watchdog envelope.
+resolve_next_terminal() {                 # <claude-pid> -> term_…
+  local pid="$1" term process
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  while IFS= read -r term; do
+    [[ -z "$term" ]] && continue
+    process="$("$CMUX_BIN" terminal "$term" process show --json 2>/dev/null)"
+    printf '%s' "$process" | jq -e --argjson pid "$pid" \
+      '(.pid == $pid) or ((.children // []) | index($pid) != null)' >/dev/null 2>&1 \
+      && { printf '%s' "$term"; return 0; }
+  done < <("$CMUX_BIN" --json terminal list --agents 2>/dev/null | jq -r '.[].terminal // empty' 2>/dev/null)
+  return 1
+}
 CMUX_BIN="${SELFCYCLE_CMUX_BIN:-cmux}"
+TRANSPORT="classic"
+NEXT_TERM=""
 # respawn resolves --surface within the DEFAULT workspace, so a surface belonging to another
 # workspace is rejected as "Surface not found" even though it plainly exists. Always pass this.
 WS_ARG=""
@@ -205,7 +238,7 @@ resolve_session() {                       # resolve_session <surface> -> session
 resolve_transcript() {                    # resolve_transcript <session id> -> path
   # Find by exact filename anywhere under $PROJECTS: independent of the session's cwd,
   # which we cannot assume matches the watchdog's cwd.
-  find "$PROJECTS" -maxdepth 2 -name "$1.jsonl" -type f 2>/dev/null | head -1
+  find -H "$PROJECTS" -maxdepth 2 -name "$1.jsonl" -type f 2>/dev/null | head -1
 }
 
 tx_size() { stat -f %z "$1" 2>/dev/null || echo 0; }
@@ -873,6 +906,39 @@ submit_until_seen() {
   return 1
 }
 
+# Next's `terminal send` owns the composer transaction (paste + Enter), so there
+# is no valid independent keypress to retry.  A nonzero result is a refusal, while
+# a successful send is waited on exactly once; retrying either case can duplicate
+# a /compact or continuation.  This is intentionally a different contract from
+# Classic's unreliable raw key transport above.
+next_submit_once() {
+  local term="$1" f="$2" off="$3" text="$4" needle="$5" label="$6" whole="${7:-}" alt="${8:-}"
+  local out rc waited=0 next_note="$PROCESS_NOTE_SECS"
+  out="$("$CMUX_BIN" terminal "$term" send --text "$text" --wait none 2>&1)"; rc=$?
+  if (( rc != 0 )); then
+    log "FAIL Next $label was refused (rc=$rc): $(printf '%s' "$out" | tr '\n\r' ' ' | cut -c1-240)"
+    return 1
+  fi
+  while (( waited < PROCESS_WAIT_SECS )); do
+    sleep "$POLL"; waited=$(( waited + POLL ))
+    if [[ -n "$alt" ]] && "$alt" "$f" "$off"; then
+      log "OK Next $label took effect (observed directly, ${waited}s)"
+      return 0
+    fi
+    if [[ -z "$alt" ]] && saw_user_text "$f" "$off" "$needle" \
+       && { [[ -z "$whole" ]] || saw_user_text "$f" "$off" "$whole"; }; then
+      log "OK Next $label consumed (${waited}s)"
+      return 0
+    fi
+    if (( waited >= next_note )); then
+      log "Next $label accepted but not yet processed (${waited}s); waiting without re-sending"
+      next_note=$(( next_note + PROCESS_NOTE_SECS ))
+    fi
+  done
+  log "FAIL Next $label was accepted but never processed within ${PROCESS_WAIT_SECS}s; NOT re-sending"
+  return 3
+}
+
 # Deterministically answer the small set of known, safe blocking dialogs. We do NOT blanket-press
 # Enter: a tool-permission prompt must never be auto-approved by a refresh watchdog.
 #
@@ -915,7 +981,11 @@ handle_dialogs() {
 do_compact() {
   local surf="$1" f="$2" off="$3" prompt="$4" nonce="$5" armed_pid="${6:-}" outcome="compacted"
   local src
-  submit_until_seen "$surf" "$f" "$off" "/compact" "/compact" "compact-command" "" compact_effect_seen sendnow; src=$?
+  if [[ "$TRANSPORT" == "next" ]]; then
+    next_submit_once "$NEXT_TERM" "$f" "$off" "/compact" "/compact" "compact-command" "" compact_effect_seen; src=$?
+  else
+    submit_until_seen "$surf" "$f" "$off" "/compact" "/compact" "compact-command" "" compact_effect_seen sendnow; src=$?
+  fi
   if (( src != 0 )); then
     if (( src == 3 )); then
       # The box took it and emptied, but it never ran. Either it is queued behind the session's
@@ -1041,7 +1111,11 @@ finish() {
   [[ -f "$f" ]] || { local sid; sid="$(resolve_session "$surf")"; [[ -n "$sid" ]] && f="$(resolve_transcript "$sid")"; }
   if [[ ! -f "$f" ]]; then
     log "FAIL cannot locate transcript; injecting continuation blind"
-    submit "$surf" "$prompt"
+    if [[ "$TRANSPORT" == "next" ]]; then
+      next_submit_once "$NEXT_TERM" "$f" "$off" "$prompt" "$nonce" "continuation-prompt"
+    else
+      submit "$surf" "$prompt"
+    fi
     notify_fail "$surf" "self-cycle: continuation sent but could not be verified (no transcript)."
     return 1
   fi
@@ -1057,7 +1131,13 @@ finish() {
   # Pass the flattened payload as the completeness proof: submit() flattens before sending, so this
   # is the exact byte sequence that must appear in the transcript.
   local flat; flat="$(flatten_prompt "$full")"
-  if ! submit_until_seen "$surf" "$f" "$off" "$full" "$nonce" "continuation-prompt" "$flat"; then
+  local delivered=0
+  if [[ "$TRANSPORT" == "next" ]]; then
+    next_submit_once "$NEXT_TERM" "$f" "$off" "$full" "$nonce" "continuation-prompt" "$flat" && delivered=1
+  else
+    submit_until_seen "$surf" "$f" "$off" "$full" "$nonce" "continuation-prompt" "$flat" && delivered=1
+  fi
+  if (( delivered == 0 )); then
     notify_fail "$surf" "self-cycle: the continuation prompt could not be delivered. Session may be idle — check it."
     log "TERMINAL outcome=$outcome continuation=UNDELIVERED"
     return 1
@@ -1108,19 +1188,36 @@ cmd_arm() {
   }
   CMUX_BIN="$bin"
 
-  local surf="${SELFCYCLE_SURFACE:-${CMUX_SURFACE_ID:-}}"
-  [[ -z "$surf" ]] && { echo "SELFCYCLE_ABORT no CMUX_SURFACE_ID — this session is not in a cmux pane" >&2; return 1; }
+  local surf="${SELFCYCLE_SURFACE:-${CMUX_SURFACE_ID:-}}" transport="classic" term="" armed_pid=""
+  if [[ -z "$surf" ]] && cmux_is_next; then
+    transport="next"
+    armed_pid="$(own_claude_pid)" || armed_pid=""
+    term="$(resolve_next_terminal "$armed_pid")" || term=""
+    [[ -n "$term" ]] || {
+      echo "SELFCYCLE_ABORT cmux Next could not map this Claude process to a term_ terminal" >&2
+      return 1
+    }
+    surf="$term"
+  fi
+  [[ -z "$surf" ]] && { echo "SELFCYCLE_ABORT no CMUX_SURFACE_ID and no cmux Next terminal mapping — this session is not in a supported cmux pane" >&2; return 1; }
 
-  # cmux also hosts NON-TERMINAL agent surfaces (--type agent-session --renderer react). Keystroke
-  # injection cannot reach those at all, so refuse up front rather than flail against them.
-  local probe; probe="$("$CMUX_BIN" read-screen --surface "$surf" --lines 2 2>&1)"
-  if grep -qi 'not a terminal' <<<"$probe"; then
-    echo "SELFCYCLE_ABORT surface $surf is not a terminal (native agent surface) — keystroke injection is impossible here" >&2
-    return 1
+  if [[ "$transport" == "classic" ]]; then
+    # cmux also hosts NON-TERMINAL agent surfaces (--type agent-session --renderer react). Keystroke
+    # injection cannot reach those at all, so refuse up front rather than flail against them.
+    local probe; probe="$("$CMUX_BIN" read-screen --surface "$surf" --lines 2 2>&1)"
+    if grep -qi 'not a terminal' <<<"$probe"; then
+      echo "SELFCYCLE_ABORT surface $surf is not a terminal (native agent surface) — keystroke injection is impossible here" >&2
+      return 1
+    fi
   fi
 
-  local sid; sid="$(resolve_session "$surf")"
+  local sid
+  if [[ "$transport" == "next" ]]; then sid="${CLAUDE_CODE_SESSION_ID:-}"; else sid="$(resolve_session "$surf")"; fi
   [[ -z "$sid" ]] && { echo "SELFCYCLE_ABORT cannot resolve session id for surface $surf" >&2; return 1; }
+  if [[ "$mode" == "refresh" && "$transport" == "next" ]]; then
+    echo "SELFCYCLE_ABORT self-refresh is not supported for cmux Next managed agent terminals; use compact" >&2
+    return 1
+  fi
   local f; f="$(resolve_transcript "$sid")"
   if [[ -z "$f" || ! -f "$f" ]]; then
     # Say what was SEEN, not just the verdict. This abort fired four times on a live session whose
@@ -1129,8 +1226,8 @@ cmd_arm() {
     # new to have a file yet, and a registry naming a session that never existed all printed the
     # same line. The counts below discriminate all three at a glance.
     local n_dirs n_files
-    n_dirs="$(find "$PROJECTS" -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' ')"
-    n_files="$(find "$PROJECTS" -maxdepth 2 -name '*.jsonl' -type f 2>/dev/null | wc -l | tr -d ' ')"
+    n_dirs="$(find -H "$PROJECTS" -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' ')"
+    n_files="$(find -H "$PROJECTS" -maxdepth 2 -name '*.jsonl' -type f 2>/dev/null | wc -l | tr -d ' ')"
     echo "SELFCYCLE_ABORT cannot locate transcript for session $sid (candidates: $(session_candidates "$surf" | sort -u | tr '\n' ' ')searched $PROJECTS: root_exists=$([[ -d "$PROJECTS" ]] && echo yes || echo NO) project_dirs=$n_dirs transcripts=$n_files). Report this and STOP; do not retry." >&2
     log "ABORT cannot locate transcript for $sid: root_exists=$([[ -d "$PROJECTS" ]] && echo yes || echo NO) project_dirs=$n_dirs transcripts=$n_files"
     return 1
@@ -1179,12 +1276,13 @@ cmd_arm() {
   fi
   local off; off="$(tx_size "$f")"
   local env="$STATE/$surf.json"
-  local armed_pid; armed_pid="$(resolve_armed_pid "$surf" "$sid")" || armed_pid=""
+  [[ -n "$armed_pid" ]] || armed_pid="$(resolve_armed_pid "$surf" "$sid")" || armed_pid=""
   jq -n --arg m "$mode" --arg s "$surf" --arg sid "$sid" --arg f "$f" --argjson off "$off" \
         --arg n "$nonce" --arg p "$prompt" --arg r "$resume" --argjson t "$(now)" \
         --arg bin "$CMUX_BIN" --arg pid "$armed_pid" --arg ws "${CMUX_WORKSPACE_ID:-}" \
+        --arg transport "$transport" --arg terminal "$term" \
         --arg pf "$pfile" \
-    '{mode:$m, surface:$s, session_id:$sid, transcript:$f, offset:$off, nonce:$n, prompt:$p, prompt_file:$pf, resume:$r, armed_at:$t, cmux_bin:$bin, armed_pid:$pid, workspace:$ws}' \
+    '{mode:$m, surface:$s, session_id:$sid, transcript:$f, offset:$off, nonce:$n, prompt:$p, prompt_file:$pf, resume:$r, armed_at:$t, cmux_bin:$bin, armed_pid:$pid, workspace:$ws, transport:$transport, terminal:$terminal}' \
     > "$env"
 
   # Detach so the watchdog outlives this session. VERIFIED: a double-forked nohup child reparented to
@@ -1209,11 +1307,17 @@ cmd_watch() {
   LOG_TAG="${surf:0:8}"
   local armed_pid; armed_pid="$(jq -r '.armed_pid // ""' "$env")"
   local ws; ws="$(jq -r '.workspace // ""' "$env")"
+  TRANSPORT="$(jq -r '.transport // "classic"' "$env")"
+  NEXT_TERM="$(jq -r '.terminal // ""' "$env")"
   PROMPT_FILE="$(jq -r '.prompt_file // ""' "$env")"
+  if [[ "$TRANSPORT" == "next" && -z "$NEXT_TERM" ]]; then
+    log "FAIL Next envelope has no terminal id; cannot safely deliver"
+    return 1
+  fi
   [[ -n "$ws" ]] && WS_ARG="--workspace $ws"
   # Prefer the binary proven working at arm time; re-resolve if it has since gone stale.
   local baked; baked="$(jq -r '.cmux_bin // ""' "$env")"
-  if [[ -n "$baked" && -x "$baked" && "$("$baked" ping 2>/dev/null)" == "PONG" ]]; then
+  if [[ -n "$baked" && -x "$baked" ]] && "$baked" ping >/dev/null 2>&1; then
     CMUX_BIN="$baked"
   elif CMUX_BIN="$(resolve_cmux)"; then
     log "WARN baked cmux path stale; re-resolved to $CMUX_BIN"
@@ -1243,7 +1347,13 @@ cmd_watch() {
   local rc=0
   case "$mode" in
     compact) do_compact "$surf" "$f" "$off" "$prompt" "$nonce" "$armed_pid" ;;
-    refresh) do_refresh "$surf" "$f" "$off" "$prompt" "$nonce" "$resume" ;;
+    refresh)
+      if [[ "$TRANSPORT" == "next" ]]; then
+        log "FAIL self-refresh is unsupported on cmux Next; refusing to replace a managed agent terminal"
+        finish "$surf" "$f" "$off" "$prompt" "$nonce" "refresh-unsupported"
+        return 1
+      fi
+      do_refresh "$surf" "$f" "$off" "$prompt" "$nonce" "$resume" ;;
     *) log "FAIL unknown mode $mode"; return 1 ;;
   esac
   rc=$?

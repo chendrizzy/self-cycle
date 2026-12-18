@@ -1199,7 +1199,11 @@ cmd_arm() {
   CMUX_BIN="$bin"
 
   local surf="${SELFCYCLE_SURFACE:-${CMUX_SURFACE_ID:-}}" transport="classic" term="" armed_pid=""
-  if [[ -z "$surf" ]] && cmux_is_next; then
+  # Pick the transport by the APP, not by whether CMUX_SURFACE_ID happens to be set: sessions
+  # resumed across the cmux 2.0 update still carry a classic UUID in CMUX_SURFACE_ID, which used to
+  # route them to the removed read-screen/send verbs, so self-compact armed but never fired (2026-12-18).
+  if [[ -z "${SELFCYCLE_SURFACE:-}" ]] && cmux_is_next; then
+    surf=""
     transport="next"
     armed_pid="$(own_claude_pid)" || armed_pid=""
     term="$(resolve_next_terminal "$armed_pid")" || term=""

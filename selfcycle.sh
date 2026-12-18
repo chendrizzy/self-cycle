@@ -147,6 +147,16 @@ NEXT_TERM=""
 WS_ARG=""
 PROMPT_FILE=""
 
+# cmux 2 removed `read-screen`; the Next transport reads a term_… screen with
+# `cmux terminal <term> screen read --lines N`. Every screen read goes through here.
+screen_read() {                           # <surface> <lines>
+  if [[ "$TRANSPORT" == "next" && -n "$NEXT_TERM" ]]; then
+    cmuxr terminal "$NEXT_TERM" screen read --lines "$2"
+  else
+    cmuxr read-screen --surface "$1" --lines "$2"
+  fi
+}
+
 # Every cmux call is retried: the socket can transiently refuse writes (observed:
 # "Failed to write to socket (Broken pipe, errno 32)") while the app is busy respawning a pane.
 # A detached process CAN reach the socket (verified: ppid=1, env -i) — transient failures are the
@@ -492,7 +502,7 @@ flatten_prompt() {
 box_raw() {                               # prints the marker line verbatim; rc 1 if not visible
   local raw
   raw="$( ( set +o pipefail
-    cmuxr read-screen --surface "$1" --lines "$BOX_LINES" 2>/dev/null | grep -E '^❯' | tail -1 ) )"
+    screen_read "$1" "$BOX_LINES" 2>/dev/null | grep -E '^❯' | tail -1 ) )"
   [[ -z "$raw" ]] && return 1
   printf '%s' "$raw"
   return 0
@@ -533,7 +543,7 @@ EMPTY_HINT_RE='^(Press up to edit queued messages|Press up to edit queued messag
 
 box_text() {                              # whole box on one line; rc 1 unless marker AND border seen
   local region
-  region="$(cmuxr read-screen --surface "$1" --lines "$BOX_LINES" 2>/dev/null | awk '
+  region="$(screen_read "$1" "$BOX_LINES" 2>/dev/null | awk '
     /^❯/       { buf = substr($0, length("❯") + 1); on = 1; closed = 0; next }
     on && /^─/ { on = 0; closed = 1; next }
     on         { buf = buf " " $0 }
@@ -590,7 +600,7 @@ screen_excerpt() {
   # into the log - after which `cat` and every UTF-8 tool refused the whole file with "stream did
   # not contain valid UTF-8". A diagnostic that makes the log unreadable is worse than no
   # diagnostic. Dropping the box-drawing runs also makes the excerpts easier to read.
-  cmuxr read-screen --surface "$1" --lines "${2:-8}" 2>&1 \
+  screen_read "$1" "${2:-8}" 2>&1 \
     | tr -d '\r' | tr '\n' '|' | tr -s ' |' ' |' | tr -cd '\11\40-\176' | cut -c1-320
 }
 
@@ -949,12 +959,12 @@ next_submit_once() {
 # cannot get it there, we refuse to guess and notify instead.
 handle_dialogs() {
   local surf="$1" screen i sel
-  screen="$(cmuxr read-screen --surface "$surf" --lines 40 2>/dev/null)"
+  screen="$(screen_read "$surf" 40 2>/dev/null)"
   [[ -z "$screen" ]] && return 0
 
   if grep -qE 'trust this folder|trust the files in this folder' <<<"$screen"; then
     for i in 1 2 3 4; do
-      sel="$(cmuxr read-screen --surface "$surf" --lines 40 2>/dev/null | grep -E '^[[:space:]]*❯' | tail -1)"
+      sel="$(screen_read "$surf" 40 2>/dev/null | grep -E '^[[:space:]]*❯' | tail -1)"
       if grep -qiE 'trust this folder|trust the files' <<<"$sel"; then
         log "dialog: trust prompt, affirmative option confirmed selected; accepting"
         cmuxr send-key --surface "$surf" enter >/dev/null 2>&1

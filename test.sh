@@ -1043,6 +1043,28 @@ checkn "work anchor: an assistant after a mere mention does not count"   saw_ass
 check  "work anchor: an assistant after a mid-turn hand-over counts"     saw_assistant_after_text "$FIX/midturn.jsonl" 0 "$MT_NONCE"
 checkn "work anchor: a hand-over with no assistant after it does not"    saw_assistant_after_text "$FIX/midturn-idle.jsonl" 0 "$MT_NONCE"
 
+echo "== cmux Next: map a Claude pid nested below the shell's direct children (source-level) =="
+NT="$(mktemp -d)"
+cat > "$NT/cmux" <<'FAKE'
+#!/bin/sh
+case "$*" in
+  "--json terminal list --agents") echo '[{"terminal":"term_other"},{"terminal":"term_finale"}]';;
+  "terminal term_other process show --json") echo '{"pid":500,"children":[501]}';;
+  "terminal term_finale process show --json") echo '{"pid":2633,"children":[20150]}';;
+esac
+FAKE
+cat > "$NT/ps" <<'FAKE'
+#!/bin/sh
+case "$2" in 3518) echo 20150;; 20150) echo 2633;; 2633) echo 1;; 501) echo 500;; 500) echo 1;; *) echo 1;; esac
+FAKE
+chmod +x "$NT/cmux" "$NT/ps"
+GOT="$(CMUX_BIN="$NT/cmux" SELFCYCLE_PS="$NT/ps" resolve_next_terminal 3518)"
+check "a grandchild Claude (zsh -> zsh -> claude) maps to its terminal" test "$GOT" = "term_finale"
+GOT="$(CMUX_BIN="$NT/cmux" SELFCYCLE_PS="$NT/ps" resolve_next_terminal 501)"
+check "a direct child still maps to its terminal" test "$GOT" = "term_other"
+checkn "an unrelated pid maps to no terminal" env CMUX_BIN="$NT/cmux" SELFCYCLE_PS="$NT/ps" bash -c 'source "$1" >/dev/null; resolve_next_terminal 9999' _ "$ENGINE"
+rm -rf "$NT"
+
 echo
 echo "RESULT pass=$PASS fail=$FAIL"
 [[ $FAIL -eq 0 ]]

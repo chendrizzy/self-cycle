@@ -127,14 +127,27 @@ cmux_is_next() {
 # time this script is a descendant of the Claude process, however, and Next exposes
 # that process as a direct child of exactly one agent terminal.  Resolve the stable
 # terminal id then carry it into the detached watchdog envelope.
+# A terminal's `process show` lists its shell pid and only that shell's DIRECT children. Claude is
+# often deeper: a resume typed into a nested shell, a wrapper, `zsh -> zsh -> claude` (Finale,
+# 2026-12-18: abort "could not map"). So match on the whole ancestor chain of the Claude pid.
+pid_ancestors() {                         # <pid> -> JSON array of pid and its ancestors
+  local p="$1" out="" depth=0
+  while [[ "$p" =~ ^[0-9]+$ && "$p" != "0" && "$p" != "1" && $depth -lt 32 ]]; do
+    out="${out:+$out,}$p"
+    p="$(${SELFCYCLE_PS:-ps} -p "$p" -o ppid= 2>/dev/null | tr -d ' ')"
+    depth=$(( depth + 1 ))
+  done
+  printf '[%s]' "$out"
+}
 resolve_next_terminal() {                 # <claude-pid> -> term_…
-  local pid="$1" term process
+  local pid="$1" term process anc
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  anc="$(pid_ancestors "$pid")"
   while IFS= read -r term; do
     [[ -z "$term" ]] && continue
     process="$("$CMUX_BIN" terminal "$term" process show --json 2>/dev/null)"
-    printf '%s' "$process" | jq -e --argjson pid "$pid" \
-      '(.pid == $pid) or ((.children // []) | index($pid) != null)' >/dev/null 2>&1 \
+    printf '%s' "$process" | jq -e --argjson anc "$anc" \
+      '(.pid as $p | $anc | index($p) != null) or ([(.children // [])[] | . as $c | $anc | index($c) != null] | any)' >/dev/null 2>&1 \
       && { printf '%s' "$term"; return 0; }
   done < <("$CMUX_BIN" --json terminal list --agents 2>/dev/null | jq -r '.[].terminal // empty' 2>/dev/null)
   return 1
